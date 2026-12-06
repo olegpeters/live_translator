@@ -90,8 +90,8 @@ class AppLocalizationsEs extends AppLocalizations {
   }
 
   @override
-  String homeBufferReorder(int count) {
-    return 'Orden ajustado ($count)';
+  String homeBufferLateDropped(int count) {
+    return 'Audio tardío descartado ($count)';
   }
 
   @override

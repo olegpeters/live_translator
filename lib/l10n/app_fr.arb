@@ -23,7 +23,7 @@
   "homeBufferTempo": "Tempo : {speed}x",
   "homeBufferPrerolling": "Mise en tampon : {buffer} s / cible : {target} s...",
   "homeBufferStatus": "Tampon : {buffer} s (cible : {target} s)",
-  "homeBufferReorder": "Ordre ajusté ({count})",
+  "homeBufferLateDropped": "Audio tardif ignoré ({count})",
   "homeLatency": "Latence : traduction {translation} s  •  TTS {tts} s",
   "statusIdle": "Inactif",
   "statusConnecting": "Connexion à Soniox...",

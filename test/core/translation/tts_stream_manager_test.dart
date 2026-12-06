@@ -7,16 +7,18 @@ import 'package:auditorium/core/translation/tts_stream_manager.dart';
 
 void main() {
   late List<Map<String, dynamic>> sent;
-  late List<TtsAudioEvent> audio;
+  late List<TtsAudioEvent> audio; // audio and end markers
+  late List<TtsAudioEvent> announced; // stream announcements (no audio, not last)
   late TtsStreamManager mgr;
 
   void setUpMgr() {
     sent = [];
     audio = [];
+    announced = [];
     mgr = TtsStreamManager(
       send: sent.add,
       configFor: (id) => {'stream_id': id, 'model': 'tts-rt-v2'},
-      onAudio: audio.add,
+      onAudio: (e) => (e.bytes.isEmpty && !e.isLast ? announced : audio).add(e),
     );
   }
 
@@ -40,6 +42,22 @@ void main() {
       final textForSix = sent.lastWhere((m) => m['stream_id'] == 'stream-6' && m.containsKey('text'));
       expect(textForSix['text'], 'Satz 4.');
       expect(textForSix['text_end'], isTrue);
+      mgr.dispose();
+    });
+  });
+
+  test('every stream is announced when it is opened, before any audio, in stream order', () {
+    fakeAsync((async) {
+      setUpMgr();
+      mgr.sendPiece(const TextPiece('Eins '));
+      expect(announced.single.streamId, 'stream-2');
+      expect(announced.single.sequenceNumber ~/ 1000000, 2);
+      mgr.sendPiece(const TextPiece('zwei.', isEnd: true)); // same stream: no second announcement
+      for (var i = 0; i < 5; i++) {
+        mgr.sendPiece(TextPiece('Satz $i.', isEnd: true)); // the last ones wait for a free slot
+      }
+      expect(announced.map((a) => a.streamId), [for (var i = 2; i <= 7; i++) 'stream-$i']);
+      expect(audio, isEmpty);
       mgr.dispose();
     });
   });

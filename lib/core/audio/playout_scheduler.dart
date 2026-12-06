@@ -26,7 +26,8 @@ class SequencedAudioDelta {
   final Uint8List bytes;
   final int sampleRate;
 
-  /// `streamIndex * 1000000 + chunkIndex`, assigned on receipt.
+  /// `streamIndex * 1000000 + chunkIndex`, assigned on receipt (so chunks of a stream are
+  /// always in order; only whole streams can overtake each other).
   final int sequenceNumber;
   final String streamId;
   final DateTime receivedAt;
@@ -57,13 +58,14 @@ class AdaptiveBufferStatus {
   /// Audio not yet played (scheduler queue + output device buffer).
   final double currentBufferDurationSeconds;
   final double currentPlaybackSpeed;
-  final int outOfOrderEvents;
+
+  /// Segments whose audio arrived after playout had already moved past them (audio dropped).
+  final int lateSegmentsDropped;
 
   /// Waiting for the current segment to build up enough audio before it starts.
   final bool isPreRolling;
   final double ttsLatencySeconds;
-  final bool hasRecentOutOfOrderEvent;
-  final double lastLateFragmentDelaySeconds;
+  final bool hasRecentLateDrop;
   final int underruns;
 
   /// 1.0 = natural pauses, 0.0 = pauses removed (catch-up).
@@ -73,11 +75,10 @@ class AdaptiveBufferStatus {
     required this.targetDelaySeconds,
     required this.currentBufferDurationSeconds,
     required this.currentPlaybackSpeed,
-    required this.outOfOrderEvents,
+    required this.lateSegmentsDropped,
     required this.isPreRolling,
     this.ttsLatencySeconds = 0.0,
-    this.hasRecentOutOfOrderEvent = false,
-    this.lastLateFragmentDelaySeconds = 0.0,
+    this.hasRecentLateDrop = false,
     this.underruns = 0,
     this.pauseScale = 1.0,
   });
@@ -90,12 +91,12 @@ class _Segment {
 
   /// Arrival time and audio seconds received before that chunk (for the need estimate).
   final List<(DateTime, double)> arrivals = [];
-  int lastReceivedSeq = 0;
-  int lastEmittedSeq = 0;
   bool ended = false;
   DateTime? firstArrival;
-  DateTime? lastArrival;
-  double received = 0, emitted = 0, dropped = 0;
+
+  /// Since when playout has been waiting for this segment with nothing to play.
+  DateTime? blockedSince;
+  double received = 0, emitted = 0;
   bool started = false;
   bool speechStarted = false;
   bool starving = false;
@@ -109,7 +110,9 @@ class _Segment {
 
 /// Playout scheduler for streamed TTS audio ("talkspurt"-style jitter buffer).
 ///
-/// - **Ordering:** segments (TTS streams) play strictly in stream-index order, chunks by sequence.
+/// - **Ordering:** segments (TTS streams) play strictly in stream-index order. A stream is
+///   announced when it is opened (chunk without audio), so playout waits for it even when a later
+///   stream delivers audio first, until its audio or its end marker arrives.
 /// - **Adaptive start delay:** a segment starts once it has waited long enough that, judging by
 ///   the arrival curves of recent segments, it won't starve mid-sentence (p90 + margin), or when
 ///   it is complete. Starvation is only allowed *between* segments, where it is a natural pause.
@@ -128,8 +131,9 @@ class PlayoutScheduler {
   static const double targetDecay = 0.85;
 
   // --- ordering
-  /// Wait for a missing / stalled previous segment before moving on.
-  static const int maxStreamTransitionWaitMs = 1000;
+  /// Safety net: longest wait for a segment that neither delivers audio nor ends while later
+  /// segments are ready. Normally the TTS stream manager ends such a stream first (end fallback).
+  static const int maxSegmentWaitMs = 10000;
 
   // --- pause shaping
   static const int sentencePauseMs = 350;
@@ -147,8 +151,9 @@ class PlayoutScheduler {
   static const double emergencyBacklogSeconds = 12.0;
   static const double speedRampStep = 0.05;
 
-  /// Audio handed to the output ahead of playback.
-  static const double outputLookaheadSeconds = 0.4;
+  /// Audio handed to the output ahead of playback. Covers stalls of the Dart isolate (GC, UI
+  /// work); ordering and pause decisions only happen at segment boundaries.
+  static const double outputLookaheadSeconds = 1.0;
 
   final int sampleRate;
   PcmOutput? _output;
@@ -166,12 +171,14 @@ class PlayoutScheduler {
   double _targetDelaySeconds = initialTargetDelay;
   double _speed = 1.0;
   double _pauseScale = 1.0;
-  int _outOfOrderEvents = 0;
+  int _lateSegmentsDropped = 0;
+  String? _lastLateSegmentId;
   int _underruns = 0;
+  int _deviceUnderruns = 0;
+  int _feedUnderruns = 0;
   double _ttsLatencySeconds = 0.0;
-  double _lastLateFragmentSeconds = 0.0;
-  bool _hasRecentOutOfOrderEvent = false;
-  Timer? _outOfOrderFlashTimer;
+  bool _hasRecentLateDrop = false;
+  Timer? _lateDropFlashTimer;
   Timer? _wakeTimer;
   DateTime? _wakeAt;
   bool _feeding = false;
@@ -195,13 +202,15 @@ class PlayoutScheduler {
 
   double get targetDelaySeconds => _targetDelaySeconds;
   double get currentPlaybackSpeed => _speed;
-  int get outOfOrderEvents => _outOfOrderEvents;
+  int get lateSegmentsDropped => _lateSegmentsDropped;
   int get underruns => _underruns;
+
+  /// The output device ran dry although audio of the running segment was ready (feeding stalled).
+  int get feedUnderruns => _feedUnderruns;
   double get pauseScale => _pauseScale;
   bool get isPreRolling => _waitingForStart;
   double get ttsLatencySeconds => _ttsLatencySeconds;
-  bool get hasRecentOutOfOrderEvent => _hasRecentOutOfOrderEvent;
-  double get lastLateFragmentDelaySeconds => _lastLateFragmentSeconds;
+  bool get hasRecentLateDrop => _hasRecentLateDrop;
 
   /// Audio waiting in the scheduler (not yet handed to the output).
   double get queuedSeconds => _segments.values.fold(0.0, (s, seg) => s + seg.pendingSeconds);
@@ -213,11 +222,10 @@ class PlayoutScheduler {
         targetDelaySeconds: _targetDelaySeconds,
         currentBufferDurationSeconds: backlogSeconds,
         currentPlaybackSpeed: _speed,
-        outOfOrderEvents: _outOfOrderEvents,
+        lateSegmentsDropped: _lateSegmentsDropped,
         isPreRolling: _waitingForStart,
         ttsLatencySeconds: _ttsLatencySeconds,
-        hasRecentOutOfOrderEvent: _hasRecentOutOfOrderEvent,
-        lastLateFragmentDelaySeconds: _lastLateFragmentSeconds,
+        hasRecentLateDrop: _hasRecentLateDrop,
         underruns: _underruns,
         pauseScale: _pauseScale,
       );
@@ -266,12 +274,13 @@ class PlayoutScheduler {
     _targetDelaySeconds = initialTargetDelay;
     _speed = 1.0;
     _pauseScale = 1.0;
-    _outOfOrderEvents = 0;
+    _lateSegmentsDropped = 0;
+    _lastLateSegmentId = null;
     _underruns = 0;
+    _feedUnderruns = 0;
     _ttsLatencySeconds = 0.0;
-    _lastLateFragmentSeconds = 0.0;
-    _hasRecentOutOfOrderEvent = false;
-    _outOfOrderFlashTimer?.cancel();
+    _hasRecentLateDrop = false;
+    _lateDropFlashTimer?.cancel();
     _cancelWake();
     _waitingForStart = false;
     _catchUpEvaluatedFor = null;
@@ -279,7 +288,7 @@ class PlayoutScheduler {
   }
 
   void dispose() {
-    _outOfOrderFlashTimer?.cancel();
+    _lateDropFlashTimer?.cancel();
     _cancelWake();
     _outputSub?.cancel();
     _statusController.close();
@@ -294,18 +303,17 @@ class PlayoutScheduler {
     _notifyStatus();
   }
 
+  /// Adds audio of a TTS stream. A chunk without audio that is not the last one announces the
+  /// stream (sent when it is opened): playout then waits for it instead of overtaking it.
   void addChunk(SequencedAudioDelta delta) {
     final index = delta.streamIndex;
     final finished = _lastFinishedIndex;
     if (finished != null && index <= finished && !_segmentsById.containsKey(delta.streamId)) {
-      if (delta.bytes.isNotEmpty) {
-        _registerAnomaly(delta, 'late chunk for already finished segment ${delta.streamId}; dropped');
-      }
+      if (delta.bytes.isNotEmpty) _registerLateDrop(delta);
       return;
     }
 
     final seg = _segmentsById[delta.streamId] ??= _createSegment(delta.streamId, index);
-    final now = clock.now();
 
     if (delta.isLastInStream) {
       seg.ended = true;
@@ -313,27 +321,11 @@ class PlayoutScheduler {
     }
 
     if (delta.bytes.isNotEmpty) {
-      if (delta.sequenceNumber <= seg.lastEmittedSeq) {
-        seg.received += delta.durationSeconds;
-        seg.dropped += delta.durationSeconds;
-        _registerAnomaly(delta, 'chunk ${delta.sequenceNumber} after its position was played; dropped');
-      } else {
-        if (seg.lastReceivedSeq != 0 && delta.sequenceNumber != seg.lastReceivedSeq + 1) {
-          _registerAnomaly(delta, 'out-of-order chunk ${delta.sequenceNumber} (last ${seg.lastReceivedSeq})');
-        }
-        seg.lastReceivedSeq = math.max(seg.lastReceivedSeq, delta.sequenceNumber);
-        seg.firstArrival ??= delta.receivedAt;
-        seg.lastArrival = delta.receivedAt;
-        seg.arrivals.add((delta.receivedAt, seg.received));
-        seg.received += delta.durationSeconds;
-        var i = seg.pending.length;
-        while (i > 0 && seg.pending[i - 1].sequenceNumber > delta.sequenceNumber) {
-          i--;
-        }
-        seg.pending.insert(i, delta);
-      }
-    } else if (seg.firstArrival == null) {
-      seg.lastArrival = now;
+      seg.firstArrival ??= delta.receivedAt;
+      seg.blockedSince = null;
+      seg.arrivals.add((delta.receivedAt, seg.received));
+      seg.received += delta.durationSeconds;
+      seg.pending.add(delta);
     }
 
     _feed();
@@ -345,22 +337,38 @@ class PlayoutScheduler {
     return seg;
   }
 
-  void _registerAnomaly(SequencedAudioDelta delta, String message) {
-    _outOfOrderEvents++;
-    _lastLateFragmentSeconds = delta.durationSeconds;
-    _hasRecentOutOfOrderEvent = true;
-    _outOfOrderFlashTimer?.cancel();
-    _outOfOrderFlashTimer = Timer(const Duration(milliseconds: 500), () {
-      _hasRecentOutOfOrderEvent = false;
+  /// Audio for a segment playout has already moved past (it was skipped after
+  /// [maxSegmentWaitMs]); playing it now would break the order.
+  void _registerLateDrop(SequencedAudioDelta delta) {
+    if (_lastLateSegmentId == delta.streamId) return; // one event per segment
+    _lastLateSegmentId = delta.streamId;
+    _lateSegmentsDropped++;
+    _hasRecentLateDrop = true;
+    _lateDropFlashTimer?.cancel();
+    _lateDropFlashTimer = Timer(const Duration(milliseconds: 500), () {
+      _hasRecentLateDrop = false;
       _notifyStatus();
     });
-    AppLogger.warning('PlayoutScheduler $message', tag: 'PlayoutScheduler');
+    AppLogger.warning(
+      'PlayoutScheduler late audio for already finished segment ${delta.streamId}; dropped',
+      tag: 'PlayoutScheduler',
+    );
   }
 
   // ------------------------------------------------------------------ output feedback
 
   void _onOutputStatus(PcmOutputStatus status) {
     final current = _currentSegment();
+    if (status.deviceUnderruns > _deviceUnderruns && current != null && current.started && current.pending.isNotEmpty) {
+      // The device buffer also runs empty at every natural pause; only this case is a fault.
+      _feedUnderruns++;
+      AppLogger.warning(
+        'PlayoutScheduler device underrun with ${current.pendingSeconds.toStringAsFixed(2)}s of '
+        '${current.id} ready (feeding stalled; total $_feedUnderruns)',
+        tag: 'PlayoutScheduler',
+      );
+    }
+    _deviceUnderruns = status.deviceUnderruns;
     if (status.isIdle && current != null && current.started && !current.ended && current.pending.isEmpty) {
       if (!current.starving) {
         current.starving = true;
@@ -410,28 +418,15 @@ class PlayoutScheduler {
         return null;
       }
 
-      // Ordering: don't skip a missing earlier segment too eagerly.
-      final finished = _lastFinishedIndex;
-      if (!seg.started && finished != null && seg.index > finished + 1 && !_flushAll) {
-        final since = seg.firstArrival ?? seg.lastArrival ?? now;
-        final waited = now.difference(since).inMilliseconds;
-        if (waited < maxStreamTransitionWaitMs) {
-          _scheduleWake(Duration(milliseconds: maxStreamTransitionWaitMs - waited));
-          return null;
-        }
-        AppLogger.warning(
-          'PlayoutScheduler segment(s) ${finished + 1}..${seg.index - 1} missing; continuing with ${seg.id}',
-          tag: 'PlayoutScheduler',
-        );
-      }
-
       if (!seg.started) {
         if (seg.pending.isEmpty) {
           if (seg.ended) {
             _finishSegment(seg); // stream without audio
             continue;
           }
-          _waitingForStart = seg.firstArrival != null;
+          // Announced, no audio yet: later segments wait for it.
+          _waitingForStart = false;
+          if (_skipBlocked(seg, now)) continue;
           return null;
         }
         if (!_canStart(seg, now)) {
@@ -457,7 +452,6 @@ class PlayoutScheduler {
       if (seg.pending.isNotEmpty) {
         final chunk = seg.pending.removeAt(0);
         seg.emitted += chunk.durationSeconds;
-        seg.lastEmittedSeq = chunk.sequenceNumber;
         seg.starving = false;
         final pcm = _shape(seg, chunk.bytes);
         if (pcm.isEmpty) continue;
@@ -469,21 +463,28 @@ class PlayoutScheduler {
         continue;
       }
 
-      // Started, not ended, nothing queued: starving or the stream stalled.
-      final last = seg.lastArrival ?? now;
-      final idleMs = now.difference(last).inMilliseconds;
-      final hasNext = _segments.length > 1;
-      if (hasNext && (idleMs >= maxStreamTransitionWaitMs || _flushAll)) {
-        AppLogger.warning(
-          'PlayoutScheduler segment ${seg.id} stalled ${idleMs}ms without end; moving on',
-          tag: 'PlayoutScheduler',
-        );
-        _finishSegment(seg);
-        continue;
-      }
-      if (hasNext) _scheduleWake(Duration(milliseconds: maxStreamTransitionWaitMs - idleMs));
+      // Started, not ended, nothing queued: starving (more audio is on its way).
+      if (_skipBlocked(seg, now)) continue;
       return null;
     }
+  }
+
+  /// [seg] is next in order but has nothing to play and has not ended. Later segments wait for
+  /// it; it is only given up (returns true) when stopping or after [maxSegmentWaitMs].
+  bool _skipBlocked(_Segment seg, DateTime now) {
+    final blockedSince = seg.blockedSince ??= now;
+    if (_segments.length < 2) return false;
+    final waitedMs = now.difference(blockedSince).inMilliseconds;
+    if (!_flushAll && waitedMs < maxSegmentWaitMs) {
+      _scheduleWake(Duration(milliseconds: maxSegmentWaitMs - waitedMs));
+      return false;
+    }
+    AppLogger.warning(
+      'PlayoutScheduler segment ${seg.id} delivered no audio for ${waitedMs}ms without ending; moving on',
+      tag: 'PlayoutScheduler',
+    );
+    _finishSegment(seg);
+    return true;
   }
 
   bool _canStart(_Segment seg, DateTime now) {
@@ -682,11 +683,11 @@ class PlayoutScheduler {
   }
 
   void _logSummary(_Segment seg) {
-    if (seg.received == 0 && seg.dropped == 0) return;
-    final unplayed = seg.received - seg.emitted - seg.dropped;
+    if (seg.received == 0) return;
+    final unplayed = seg.received - seg.emitted;
     AppLogger.info(
       'PlayoutScheduler stream summary ${seg.id}: received ${seg.received.toStringAsFixed(2)}s, '
-      'played ${seg.emitted.toStringAsFixed(2)}s, dropped ${seg.dropped.toStringAsFixed(2)}s'
+      'played ${seg.emitted.toStringAsFixed(2)}s'
       '${unplayed.abs() > 0.001 ? ', unplayed ${unplayed.toStringAsFixed(2)}s' : ''}',
       tag: 'PlayoutScheduler',
     );

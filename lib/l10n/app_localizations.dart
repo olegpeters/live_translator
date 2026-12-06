@@ -242,11 +242,11 @@ abstract class AppLocalizations {
   /// **'Buffer: {buffer}s (target: {target}s)'**
   String homeBufferStatus(String buffer, String target);
 
-  /// No description provided for @homeBufferReorder.
+  /// No description provided for @homeBufferLateDropped.
   ///
   /// In en, this message translates to:
-  /// **'Order adjusted ({count})'**
-  String homeBufferReorder(int count);
+  /// **'Late audio dropped ({count})'**
+  String homeBufferLateDropped(int count);
 
   /// No description provided for @homeLatency.
   ///

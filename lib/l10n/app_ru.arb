@@ -23,7 +23,7 @@
   "homeBufferTempo": "Темп: {speed}x",
   "homeBufferPrerolling": "Буферизация: {buffer} с / цель: {target} с...",
   "homeBufferStatus": "Буфер: {buffer} с (цель: {target} с)",
-  "homeBufferReorder": "Порядок скорректирован ({count})",
+  "homeBufferLateDropped": "Опоздавшее аудио отброшено ({count})",
   "homeLatency": "Задержка: перевод {translation} с  •  TTS {tts} с",
   "statusIdle": "Неактивно",
   "statusConnecting": "Подключение к Soniox...",

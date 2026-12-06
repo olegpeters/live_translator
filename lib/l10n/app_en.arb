@@ -50,8 +50,8 @@
       }
     }
   },
-  "homeBufferReorder": "Order adjusted ({count})",
-  "@homeBufferReorder": {
+  "homeBufferLateDropped": "Late audio dropped ({count})",
+  "@homeBufferLateDropped": {
     "placeholders": {
       "count": {
         "type": "int"

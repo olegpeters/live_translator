@@ -23,6 +23,10 @@ class FakePcmOutput implements PcmOutput {
 
   /// Ticks where the device ran dry while audio had been played before.
   int idleTicks = 0;
+  int _underruns = 0;
+
+  /// Next status reports one more device underrun.
+  void reportUnderrun() => _underruns++;
 
   @override
   Stream<PcmOutputStatus> get status => _status.stream;
@@ -42,6 +46,7 @@ class FakePcmOutput implements PcmOutput {
         queuedFrames: _queuedFrames.round(),
         sampleRate: rate,
         speed: _speed,
+        deviceUnderruns: _underruns,
       ));
     });
   }
@@ -107,6 +112,9 @@ SequencedAudioDelta chunk(int stream, int idx, Uint8List bytes, {bool last = fal
       boundary: boundary,
     );
 
+/// Announcement of a stream (sent when it is opened): no audio, not the last chunk.
+SequencedAudioDelta announce(int stream) => chunk(stream, 0, Uint8List(0));
+
 void main() {
   late FakePcmOutput output;
   late PlayoutScheduler scheduler;
@@ -151,12 +159,101 @@ void main() {
       setUpScheduler();
       scheduler.addChunk(chunk(2, 1, speech(0.3), last: true));
       async.elapse(const Duration(milliseconds: 2000));
-      // stream-4 arrives before stream-3
+      // stream-4 delivers before stream-3 (both announced in order when they were opened)
+      scheduler.addChunk(announce(3));
+      scheduler.addChunk(announce(4));
       scheduler.addChunk(chunk(4, 1, speech(0.3), last: true));
       async.elapse(const Duration(milliseconds: 300));
       scheduler.addChunk(chunk(3, 1, speech(0.3), last: true));
       async.elapse(const Duration(milliseconds: 3000));
       expect(output.segmentOrder, ['stream-2', 'stream-3', 'stream-4']);
+      tearDownScheduler();
+    });
+  });
+
+  test('an announced stream that is seconds late is waited for, nothing is dropped', () {
+    fakeAsync((async) {
+      setUpScheduler();
+      scheduler.addChunk(announce(2));
+      scheduler.addChunk(announce(3));
+      scheduler.addChunk(chunk(3, 1, speech(0.3), last: true));
+      async.elapse(const Duration(seconds: 6)); // e.g. stream-2 is retried after a 429
+      expect(output.writes, isEmpty);
+      scheduler.addChunk(chunk(2, 1, speech(0.3), last: true));
+      async.elapse(const Duration(seconds: 2));
+      expect(output.segmentOrder, ['stream-2', 'stream-3']);
+      expect(scheduler.lateSegmentsDropped, 0);
+      tearDownScheduler();
+    });
+  });
+
+  test('an announced stream that ends without audio releases the next one at once', () {
+    fakeAsync((async) {
+      setUpScheduler();
+      scheduler.addChunk(announce(2));
+      scheduler.addChunk(announce(3));
+      scheduler.addChunk(chunk(3, 1, speech(0.3), last: true));
+      async.elapse(const Duration(milliseconds: 500));
+      expect(output.writes, isEmpty);
+      scheduler.addChunk(chunk(2, 0, Uint8List(0), last: true)); // end marker (error / fallback)
+      async.elapse(const Duration(milliseconds: 100));
+      expect(output.segmentOrder, ['stream-3']);
+      tearDownScheduler();
+    });
+  });
+
+  test('safety net: a stream that neither delivers nor ends is given up after maxSegmentWaitMs', () {
+    fakeAsync((async) {
+      setUpScheduler();
+      scheduler.addChunk(announce(2));
+      scheduler.addChunk(announce(3));
+      scheduler.addChunk(chunk(3, 1, speech(0.3), last: true));
+      async.elapse(const Duration(milliseconds: PlayoutScheduler.maxSegmentWaitMs - 100));
+      expect(output.writes, isEmpty);
+      async.elapse(const Duration(milliseconds: 300));
+      expect(output.segmentOrder, ['stream-3']);
+      // Its audio comes after all: dropped (would be out of order), counted once per segment.
+      scheduler.addChunk(chunk(2, 1, speech(0.3)));
+      scheduler.addChunk(chunk(2, 2, speech(0.3), last: true));
+      async.elapse(const Duration(seconds: 1));
+      expect(output.segmentOrder, ['stream-3']);
+      expect(scheduler.lateSegmentsDropped, 1);
+      tearDownScheduler();
+    });
+  });
+
+  test('a running segment whose audio stalls keeps its place until it continues', () {
+    fakeAsync((async) {
+      setUpScheduler();
+      scheduler.addChunk(announce(2));
+      scheduler.addChunk(chunk(2, 1, speech(0.5)));
+      scheduler.addChunk(announce(3));
+      scheduler.addChunk(chunk(3, 1, speech(0.3), last: true));
+      async.elapse(const Duration(seconds: 6)); // stream-2 started (target delay), then starved
+      expect(output.segmentOrder, ['stream-2']);
+      scheduler.addChunk(chunk(2, 2, speech(0.5), last: true));
+      async.elapse(const Duration(seconds: 2));
+      expect(output.segmentOrder, ['stream-2', 'stream-3']);
+      expect(output.writes.where((w) => w.$1 == 'stream-2').fold<int>(0, (s, w) => s + w.$2), closeTo(rate, rate * 0.05));
+      tearDownScheduler();
+    });
+  });
+
+  test('device underrun while audio of the running segment is ready counts as feed underrun', () {
+    fakeAsync((async) {
+      setUpScheduler();
+      for (var i = 1; i <= 6; i++) {
+        scheduler.addChunk(chunk(2, i, speech(0.5), last: i == 6));
+      }
+      async.elapse(const Duration(milliseconds: 500));
+      expect(scheduler.feedUnderruns, 0);
+      output.reportUnderrun(); // segment running, ~2 s still queued in the scheduler
+      async.elapse(const Duration(milliseconds: 100));
+      expect(scheduler.feedUnderruns, 1);
+      async.elapse(const Duration(seconds: 5));
+      output.reportUnderrun(); // natural end of audio: not a fault
+      async.elapse(const Duration(milliseconds: 100));
+      expect(scheduler.feedUnderruns, 1);
       tearDownScheduler();
     });
   });
@@ -170,7 +267,7 @@ void main() {
       scheduler.addChunk(chunk(2, 2, speech(0.3)));
       async.elapse(const Duration(milliseconds: 1000));
       expect(output.writes.length, writes);
-      expect(scheduler.outOfOrderEvents, 1);
+      expect(scheduler.lateSegmentsDropped, 1);
       tearDownScheduler();
     });
   });

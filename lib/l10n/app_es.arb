@@ -23,7 +23,7 @@
   "homeBufferTempo": "Velocidad: {speed}x",
   "homeBufferPrerolling": "Almacenando: {buffer} s / objetivo: {target} s...",
   "homeBufferStatus": "Búfer: {buffer} s (objetivo: {target} s)",
-  "homeBufferReorder": "Orden ajustado ({count})",
+  "homeBufferLateDropped": "Audio tardío descartado ({count})",
   "homeLatency": "Latencia: traducción {translation} s  •  TTS {tts} s",
   "statusIdle": "Inactivo",
   "statusConnecting": "Conectando con Soniox...",

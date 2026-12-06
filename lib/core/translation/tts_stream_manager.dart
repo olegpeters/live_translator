@@ -8,7 +8,8 @@ import 'package:flutter/foundation.dart' show kReleaseMode;
 import '../audio/playout_scheduler.dart' show SegmentBoundary;
 import 'translation_segmenter.dart';
 
-/// Audio (or end marker) of one TTS stream, with a sequence number for playout ordering.
+/// Audio of one TTS stream, with a sequence number for playout ordering. Without audio it is
+/// the stream's announcement (sent when the stream is opened, [isLast] false) or its end marker.
 class TtsAudioEvent {
   final String streamId;
 
@@ -53,6 +54,9 @@ class _TtsStream {
 /// Manages Soniox realtime TTS streams on one WebSocket connection.
 ///
 /// - One stream per [TextPiece] segment (opened on the first piece, closed by `isEnd`).
+/// - Every stream is announced to playout when it is opened and always gets an end marker
+///   (termination, error or [endFallbackTimeout]), so playout can wait for a slow stream
+///   instead of overtaking it.
 /// - At most [maxConcurrentStreams] streams are configured at once (Soniox limit: 5);
 ///   further streams wait and are configured when one terminates.
 /// - Errors without audio yet (429 / 408 / 5xx) are retried with the *same* stream id after
@@ -116,6 +120,8 @@ class TtsStreamManager {
       stream = _TtsStream('stream-$_streamIndex', _streamIndex);
       _streams[stream.id] = stream;
       _open = stream;
+      // Announce the stream: playout keeps its place until audio or the end marker arrives.
+      onAudio(TtsAudioEvent(streamId: stream.id, sequenceNumber: stream.index * 1000000, bytes: Uint8List(0)));
       if (activeStreamCount < maxConcurrentStreams) {
         _configure(stream);
       } else {

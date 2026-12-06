@@ -89,8 +89,8 @@ class AppLocalizationsRu extends AppLocalizations {
   }
 
   @override
-  String homeBufferReorder(int count) {
-    return 'Порядок скорректирован ($count)';
+  String homeBufferLateDropped(int count) {
+    return 'Опоздавшее аудио отброшено ($count)';
   }
 
   @override

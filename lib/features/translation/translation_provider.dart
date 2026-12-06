@@ -97,10 +97,9 @@ class TranslationProvider extends ChangeNotifier {
   double get audioInFlightSeconds => phoneBufferSeconds;
   double get targetDelaySeconds => playoutScheduler.targetDelaySeconds;
   double get currentPlaybackSpeed => playoutScheduler.currentPlaybackSpeed;
-  int get ttsOutOfOrderEvents => playoutScheduler.outOfOrderEvents;
-  bool get hasRecentOutOfOrderEvent => playoutScheduler.hasRecentOutOfOrderEvent;
+  int get lateSegmentsDropped => playoutScheduler.lateSegmentsDropped;
+  bool get hasRecentLateDrop => playoutScheduler.hasRecentLateDrop;
   double get ttsLatencySeconds => playoutScheduler.ttsLatencySeconds;
-  double get lastLateFragmentDelaySeconds => playoutScheduler.lastLateFragmentDelaySeconds;
   double get translationLatencySeconds => translationService.translationLatencySeconds;
   bool get isPreRolling => playoutScheduler.isPreRolling;
 

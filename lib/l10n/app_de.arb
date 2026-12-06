@@ -23,7 +23,7 @@
   "homeBufferTempo": "Tempo: {speed}x",
   "homeBufferPrerolling": "Puffern: {buffer}s / Ziel: {target}s...",
   "homeBufferStatus": "Puffer: {buffer}s (Ziel: {target}s)",
-  "homeBufferReorder": "Reihenfolge-Anpassung erfolgte ({count})",
+  "homeBufferLateDropped": "Verspätetes Audio verworfen ({count})",
   "homeLatency": "Latenz: Übersetzung {translation}s  •  TTS {tts}s",
   "statusIdle": "Inaktiv",
   "statusConnecting": "Verbinde mit Soniox...",

@@ -393,7 +393,7 @@ void main() {
 
       final receivedAudio = <Uint8List>[];
       final sub = service.onAudioDelta.listen((delta) {
-        receivedAudio.add(delta.bytes);
+        if (delta.bytes.isNotEmpty) receivedAudio.add(delta.bytes); // without stream announcements
       });
 
       // Start stream-2
@@ -455,7 +455,9 @@ void main() {
     test('audio after stream termination is dropped; audio before termination is kept', () async {
       await service.connect(apiKey: 'soniox-test-key', targetLanguage: 'ru');
       final received = <AudioDelta>[];
-      final sub = service.onAudioDelta.listen(received.add);
+      final sub = service.onAudioDelta.listen((d) {
+        if (d.bytes.isNotEmpty || d.isLastInStream) received.add(d); // without stream announcements
+      });
 
       sendTranslation(sttChannel, 'Sentence one.');
       sendEnd(sttChannel);
@@ -538,6 +540,18 @@ void main() {
       final audio = deltas.where((d) => d.bytes.isNotEmpty).toList();
       expect(audio, hasLength(2));
       expect(audio[1].sequenceNumber, greaterThan(audio[0].sequenceNumber));
+      await sub.cancel();
+    });
+
+    test('a stream is announced on onAudioDelta as soon as its first text is sent', () async {
+      await service.connect(apiKey: 'k', targetLanguage: 'ru');
+      final deltas = <AudioDelta>[];
+      final sub = service.onAudioDelta.listen(deltas.add);
+      sendTranslation(sttChannel, 'Привет всем ');
+      await pump();
+      expect(deltas.single.streamId, 'stream-2');
+      expect(deltas.single.bytes, isEmpty);
+      expect(deltas.single.isLastInStream, isFalse);
       await sub.cancel();
     });
 

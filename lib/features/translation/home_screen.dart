@@ -478,7 +478,6 @@ class _HomeScreenState extends State<HomeScreen> {
     final scheme = Theme.of(context).colorScheme;
     final buffer = provider.phoneBufferSeconds.toStringAsFixed(1);
     final target = provider.targetDelaySeconds.toStringAsFixed(1);
-    final late = provider.lastLateFragmentDelaySeconds;
     final speedUp = provider.currentPlaybackSpeed > 1.01;
     final onCard = scheme.onSecondaryContainer;
     return Card(
@@ -533,9 +532,9 @@ class _HomeScreenState extends State<HomeScreen> {
                     style: TextStyle(fontSize: 12, fontWeight: FontWeight.w500, color: onCard),
                   ),
                 ),
-                if (provider.hasRecentOutOfOrderEvent)
+                if (provider.hasRecentLateDrop)
                   Tooltip(
-                    message: l.homeBufferReorder(provider.ttsOutOfOrderEvents),
+                    message: l.homeBufferLateDropped(provider.lateSegmentsDropped),
                     child: Padding(
                       padding: const EdgeInsets.only(left: 8.0),
                       child: Icon(Icons.alt_route, size: 16, color: scheme.tertiary),
@@ -558,8 +557,7 @@ class _HomeScreenState extends State<HomeScreen> {
               l.homeLatency(
                     provider.translationLatencySeconds.toStringAsFixed(2),
                     provider.ttsLatencySeconds.toStringAsFixed(2),
-                  ) +
-                  (late > 0 ? ' (${late.toStringAsFixed(2)}s)' : ''),
+                  ),
               style: TextStyle(fontSize: 11, color: onCard, fontWeight: FontWeight.w500),
             ),
           ],
