@@ -100,6 +100,13 @@ class _Segment {
   bool started = false;
   bool speechStarted = false;
   bool starving = false;
+
+  /// The segment ran dry mid-speech: collect some audio before continuing.
+  bool rebuffering = false;
+
+  /// Arrival of the first audio after the segment ran dry.
+  DateTime? rebufferSince;
+  bool fadeInNext = false;
   Uint8List? heldSilence;
   SegmentBoundary boundary = SegmentBoundary.sentence;
 
@@ -114,8 +121,11 @@ class _Segment {
 ///   announced when it is opened (chunk without audio), so playout waits for it even when a later
 ///   stream delivers audio first, until its audio or its end marker arrives.
 /// - **Adaptive start delay:** a segment starts once it has waited long enough that, judging by
-///   the arrival curves of recent segments, it won't starve mid-sentence (p90 + margin), or when
-///   it is complete. Starvation is only allowed *between* segments, where it is a natural pause.
+///   the arrival curves of recent segments, it won't starve mid-sentence (p90 + margin) and has
+///   some audio buffered, or when it is complete. Starvation is only allowed *between* segments,
+///   where it is a natural pause.
+/// - **Rebuffering:** a segment that starved anyway continues only with a small buffer again (or
+///   when complete), so one stall gives one pause instead of stutter.
 /// - **Pause shaping:** leading/trailing silence of TTS output is trimmed and replaced by a
 ///   defined pause depending on the segment boundary (sentence / clause / soft).
 /// - **Catch-up:** with growing backlog, pauses are shortened first, then speech is played
@@ -129,6 +139,21 @@ class PlayoutScheduler {
   static const double targetMargin = 0.3;
   static const int historySize = 10;
   static const double targetDecay = 0.85;
+
+  /// Audio a segment needs buffered to start once the target delay has passed (a stall right
+  /// after the first chunk would otherwise start it nearly empty) ...
+  static const double minStartBufferSeconds = 0.3;
+
+  /// ... but it waits for that at most this much longer than the target delay.
+  static const double maxStartBufferWaitSeconds = 1.0;
+
+  // --- rebuffering after mid-segment starvation
+  /// Audio to collect before a starved segment continues: this share of the target delay,
+  /// within [minRebufferSeconds]..[maxRebufferSeconds]. The same time is the longest wait.
+  static const double rebufferTargetShare = 0.3;
+  static const double minRebufferSeconds = 0.5;
+  static const double maxRebufferSeconds = 1.5;
+  static const int rebufferFadeInSamples = 120; // 5 ms
 
   // --- ordering
   /// Safety net: longest wait for a segment that neither delivers audio nor ends while later
@@ -372,6 +397,8 @@ class PlayoutScheduler {
     if (status.isIdle && current != null && current.started && !current.ended && current.pending.isEmpty) {
       if (!current.starving) {
         current.starving = true;
+        current.rebuffering = true;
+        current.rebufferSince = null;
         _underruns++;
         AppLogger.warning(
           'PlayoutScheduler underrun: segment ${current.id} starved mid-segment '
@@ -450,11 +477,22 @@ class PlayoutScheduler {
       }
 
       if (seg.pending.isNotEmpty) {
+        if (seg.rebuffering) {
+          if (!_rebuffered(seg, now)) {
+            _waitingForStart = true;
+            return null;
+          }
+          _waitingForStart = false;
+        }
         final chunk = seg.pending.removeAt(0);
         seg.emitted += chunk.durationSeconds;
         seg.starving = false;
-        final pcm = _shape(seg, chunk.bytes);
+        var pcm = _shape(seg, chunk.bytes);
         if (pcm.isEmpty) continue;
+        if (seg.fadeInNext) {
+          seg.fadeInNext = false;
+          pcm = applyPcm16EdgeSmoothing(pcm, fadeIn: true, fadeSamples: rebufferFadeInSamples);
+        }
         return (outputGain != 1.0 ? amplifyPcm16(pcm, outputGain) : pcm, seg.id);
       }
 
@@ -491,10 +529,44 @@ class PlayoutScheduler {
     if (_flushAll || seg.ended) return true;
     final first = seg.firstArrival!;
     final waitedSeconds = now.difference(first).inMilliseconds / 1000.0;
-    if (waitedSeconds >= _targetDelaySeconds) return true;
-    _scheduleWake(Duration(milliseconds: ((_targetDelaySeconds - waitedSeconds) * 1000).ceil() + 1));
+    if (waitedSeconds < _targetDelaySeconds) {
+      _wakeInSeconds(_targetDelaySeconds - waitedSeconds);
+      return false;
+    }
+    // Waited long enough; with too little audio buffered (arrival stalled) give it a bit longer.
+    if (seg.pendingSeconds >= minStartBufferSeconds) return true;
+    final latest = _targetDelaySeconds + maxStartBufferWaitSeconds;
+    if (waitedSeconds >= latest) return true;
+    _wakeInSeconds(latest - waitedSeconds);
     return false;
   }
+
+  double get _rebufferSeconds =>
+      (_targetDelaySeconds * rebufferTargetShare).clamp(minRebufferSeconds, maxRebufferSeconds);
+
+  /// Whether a segment that ran dry mid-speech may continue: enough audio collected, complete,
+  /// or the audio that arrived first has waited as long as the buffer it was waiting for.
+  bool _rebuffered(_Segment seg, DateTime now) {
+    final need = _rebufferSeconds;
+    final since = seg.rebufferSince ??= seg.pending.first.receivedAt;
+    final waitedSeconds = now.difference(since).inMilliseconds / 1000.0;
+    final buffered = seg.pendingSeconds;
+    if (!_flushAll && !seg.ended && buffered < need && waitedSeconds < need) {
+      _wakeInSeconds(need - waitedSeconds);
+      return false;
+    }
+    seg.rebuffering = false;
+    seg.rebufferSince = null;
+    seg.fadeInNext = true;
+    AppLogger.info(
+      'PlayoutScheduler ${seg.id} continues after underrun (rebuffered ${buffered.toStringAsFixed(2)}s '
+      'in ${waitedSeconds.toStringAsFixed(2)}s, wanted ${need.toStringAsFixed(2)}s, ended=${seg.ended})',
+      tag: 'PlayoutScheduler',
+    );
+    return true;
+  }
+
+  void _wakeInSeconds(double seconds) => _scheduleWake(Duration(milliseconds: (seconds * 1000).ceil() + 1));
 
   void _startSegment(_Segment seg, DateTime now) {
     seg.started = true;

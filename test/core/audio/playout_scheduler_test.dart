@@ -329,6 +329,83 @@ void main() {
     });
   });
 
+  /// Starts stream-2 with 0.5 s of audio and lets it run dry (not ended).
+  void starve(FakeAsync async) {
+    scheduler.addChunk(chunk(2, 1, speech(0.5)));
+    async.elapse(const Duration(milliseconds: 4000));
+    expect(scheduler.underruns, 1);
+  }
+
+  int framesWritten() => output.writes.fold<int>(0, (s, w) => s + w.$2);
+
+  test('after an underrun the segment continues only with a small buffer, not chunk by chunk', () {
+    fakeAsync((async) {
+      setUpScheduler();
+      starve(async);
+      final before = framesWritten();
+      // Target delay is 3.0 s after the underrun -> 0.9 s wanted. Audio trickles in.
+      scheduler.addChunk(chunk(2, 2, speech(0.2)));
+      async.elapse(const Duration(milliseconds: 200));
+      scheduler.addChunk(chunk(2, 3, speech(0.2)));
+      async.elapse(const Duration(milliseconds: 200));
+      expect(framesWritten(), before, reason: 'still collecting');
+      expect(scheduler.isPreRolling, isTrue);
+
+      scheduler.addChunk(chunk(2, 4, speech(0.6))); // 1.0 s buffered
+      async.elapse(const Duration(milliseconds: 100));
+      expect(framesWritten() - before, closeTo(rate * 1.0, rate * 0.05));
+      expect(scheduler.underruns, 1);
+      tearDownScheduler();
+    });
+  });
+
+  test('rebuffering ends when the segment is complete, however little audio is left', () {
+    fakeAsync((async) {
+      setUpScheduler();
+      starve(async);
+      final before = framesWritten();
+      scheduler.addChunk(chunk(2, 2, speech(0.2), last: true));
+      async.elapse(const Duration(milliseconds: 100));
+      expect(framesWritten() - before, closeTo(rate * 0.2, rate * 0.05));
+      tearDownScheduler();
+    });
+  });
+
+  test('rebuffering waits no longer than the buffer it wants', () {
+    fakeAsync((async) {
+      setUpScheduler();
+      starve(async);
+      final before = framesWritten();
+      scheduler.addChunk(chunk(2, 2, speech(0.2))); // nothing follows
+      async.elapse(const Duration(milliseconds: 800));
+      expect(framesWritten(), before);
+      async.elapse(const Duration(milliseconds: 200)); // 0.9 s after the chunk arrived
+      expect(framesWritten() - before, closeTo(rate * 0.2, rate * 0.05));
+      tearDownScheduler();
+    });
+  });
+
+  test('start needs some audio buffered after the target delay, but only waits 1 s for it', () {
+    fakeAsync((async) {
+      setUpScheduler();
+      final target = (PlayoutScheduler.initialTargetDelay * 1000).round();
+      scheduler.addChunk(chunk(2, 1, speech(0.1))); // arrival stalls right after the first chunk
+      async.elapse(Duration(milliseconds: target + 300));
+      expect(output.writes, isEmpty, reason: 'only 0.1 s buffered');
+      scheduler.addChunk(chunk(2, 2, speech(0.3)));
+      async.elapse(const Duration(milliseconds: 50));
+      expect(output.writes, isNotEmpty, reason: '0.4 s buffered and target delay passed');
+
+      scheduler.addChunk(chunk(3, 1, speech(0.1)));
+      scheduler.addChunk(chunk(2, 3, Uint8List(0), last: true));
+      async.elapse(Duration(milliseconds: (scheduler.targetDelaySeconds * 1000).round() + 900));
+      expect(output.segmentOrder, ['stream-2']);
+      async.elapse(const Duration(milliseconds: 200)); // target + 1 s: starts with what it has
+      expect(output.segmentOrder, ['stream-2', 'stream-3']);
+      tearDownScheduler();
+    });
+  });
+
   test('large backlog: pauses shortened and speed ramps up gently, capped at 1.25x', () {
     fakeAsync((async) {
       setUpScheduler();
