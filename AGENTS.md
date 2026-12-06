@@ -11,6 +11,13 @@ Pipeline: Mic (`AudioService`, record) → Soniox STT + translation (`SonioxReal
   only authenticate at that region's endpoints (US key at `*.eu.soniox.com` → `401 unauthenticated`, "Incorrect
   API key"). `SonioxRegionDetector` probes EU first, then US, when a key is saved (or at start if unknown) and
   stores the region; the settings show it with a hint how to get EU processing.
+- **Connection setup (`openSonioxChannel`):** the handshake also succeeds with a wrong key (the server then sends
+  `error_code` 401 and closes). A session counts as connected only after `channel.ready` (`connect` awaits it, so a
+  network without connectivity fails the connect instead of looking connected). Native sockets use a ping interval
+  (`sonioxPingInterval`, 8 s) so a dead peer (Wi-Fi ↔ mobile data) closes the socket instead of hanging.
+- **Reconnect:** the whole session (`TranslationProvider`) retries with 1/2/4/8/15 s waits, at most 8 attempts in a
+  row; the count restarts after a connection held 30 s. The TTS socket alone (`_reconnectTtsChannel`) retries
+  without limit while live (0.3 s doubling to 5 s, ±20 % jitter); its count restarts with the first message received.
 - **Never send `api_key` in config payloads** (deprecated; "don't send it both ways"; refused from 15 Jan 2027).
 
 ## 2. Soniox STT (`stt-rt-v6`)
@@ -27,17 +34,18 @@ Pipeline: Mic (`AudioService`, record) → Soniox STT + translation (`SonioxReal
 - **Limits:** 5 concurrent streams per connection (`TtsStreamManager` uses max 4, queues the rest). A stream without text for "a few seconds" (no `text_end`) fails with `request_timeout` (408); keepalives don't extend it.
 - **Segmenting (`TranslationSegmenter`):** one TTS stream per sentence. Forward complete words only; end streams at confirmed sentence punctuation (followed by whitespace), STT `<end>`, or idle (`defaultIdleClose` 1.8 s, must stay above typical translation burst gaps ~1.6 s and below the 408 timeout). Never end streams at commas (prosody breaks, more streams → 429).
 - **Errors:** retry 408/429/5xx only if the stream produced no audio yet, with the *same* `stream_id` after `terminated` (keeps playout order). Otherwise emit an end marker.
-- **Sequence numbers** (`streamIndex * 1000000 + chunkIndex`) are assigned on receipt and stay monotonic for the whole session, including reconnects (`connect(newSession: false)`).
+- **Sequence numbers** (`streamIndex * 1000000 + chunkIndex`) are assigned on receipt and stay monotonic for the whole session, including reconnects (`connect(newSession: false)`). Chunks of one stream therefore never arrive out of order (one TCP connection, no server-side index); only whole streams overtake each other.
+- **Announcement:** when a stream is opened, `TtsStreamManager` emits an event without audio (chunk index 0, not last). Every stream later gets an end marker (termination, error, `endFallbackTimeout` 8 s).
 
 ## 4. Playout (`PlayoutScheduler`)
-- Segments (TTS streams) play strictly in stream-index order; a missing earlier segment is waited for up to `maxStreamTransitionWaitMs`. Chunks for already finished segments are dropped.
+- Segments (TTS streams) play strictly in stream-index order. An announced segment keeps its place until its audio or end marker arrives, also when later segments already have audio (a slow or retried stream must not cost a sentence). Safety net: after `maxSegmentWaitMs` (10 s) without audio or end it is skipped; its late audio is then dropped (`lateSegmentsDropped`).
 - **Start delay per segment** (talkspurt-style): a segment starts when complete or when its first chunk waited `targetDelaySeconds`. The target is learned from arrival curves: `need = max(arrival_i − first − audioBefore_i)`, target = p90(last 10) + 0.3 s, raised immediately, lowered max 15 % per segment. Starvation is only acceptable *between* segments.
 - **Pause shaping:** leading/trailing TTS silence is trimmed (−45 dBFS); pause after a segment = 350 ms (sentence) / 150 ms (clause) / 80 ms (soft), scaled down when behind.
 - **Catch-up:** backlog above target → shorten pauses first, then speed up to 1.25x (ramp 0.05 per segment, pitch-preserving via AudioTrack `PlaybackParams`); emergency (≥12 s) 1.3x without pauses.
-- Feeds the output with only ~0.4 s lookahead so ordering/timing decisions stay in Dart. Uses `package:clock` → testable with `fake_async`.
+- Feeds the output with ~1 s lookahead (covers stalls of the Dart isolate); ordering/timing decisions stay in Dart and only happen at segment boundaries. Uses `package:clock` → testable with `fake_async`.
 
 ## 5. Audio Output
-- **Android:** `PcmStreamPlayer.kt` writes PCM continuously into one AudioTrack (MODE_STREAM) — no gaps between chunks. Reports played/queued frames every 50 ms.
+- **Android:** `PcmStreamPlayer.kt` writes PCM continuously into one AudioTrack (MODE_STREAM) — no gaps between chunks. Reports played/queued frames and the AudioTrack underrun count every 50 ms. Frame counters are atomic; `flush` is requested on the main thread and executed by the writer thread (`AudioTrack.flush()` resets the playback head, so the counters restart with it). A device underrun while audio of the running segment was ready is logged as feed underrun (underruns at natural pauses are normal).
 - **Fallback (`AudioPlayersPcmOutput`, e.g. Web):** WAV batches of 1–2 s via `audioplayers`; every `play()` leaves a small gap. Web autoplay: unlock with `AudioPlayer.resume()` on a user gesture. `onPlayerComplete` fires early on Web — use the computed PCM duration.
 
 ## 6. Android
