@@ -68,6 +68,12 @@ class TranslationProvider extends ChangeNotifier {
   TranslationConnectionState _connectionState =
       TranslationConnectionState.disconnected;
   int _reconnectAttempts = 0;
+  bool _reconnecting = false;
+
+  /// The provider itself is waiting for `connect`; its failure is handled there, not through
+  /// the connection state events it causes.
+  bool _connectInProgress = false;
+  DateTime? _connectedAt;
   bool _isStopping = false;
 
   bool get isTranslating => _isTranslating;
@@ -82,7 +88,14 @@ class TranslationProvider extends ChangeNotifier {
   /// When the current session first went live (kept across reconnects); null when not running.
   DateTime? get liveSince => _liveSince;
   DateTime? _liveSince;
-  static const int maxReconnectAttempts = 3;
+  static const int maxReconnectAttempts = 8;
+
+  /// A connection that held this long counts as stable: the next loss starts at attempt 1.
+  static const Duration stableConnection = Duration(seconds: 30);
+
+  /// Wait before reconnect [attempt] (1-based): 1, 2, 4, 8, then 15 s.
+  static Duration reconnectDelay(int attempt) =>
+      Duration(seconds: attempt >= 5 ? 15 : 1 << (attempt - 1));
   String get targetTranscript => _targetTranscript.text;
   String get sourceTranscript => _sourceTranscript.text;
   double get audioLevel => _audioLevel;
@@ -144,6 +157,7 @@ class TranslationProvider extends ChangeNotifier {
           break;
         case TranslationConnectionState.connected:
           _liveSince ??= DateTime.now();
+          _connectedAt = DateTime.now();
           _status = TranslationStatus.active;
           break;
         case TranslationConnectionState.closing:
@@ -151,6 +165,7 @@ class TranslationProvider extends ChangeNotifier {
           break;
         case TranslationConnectionState.closed:
         case TranslationConnectionState.disconnected:
+          if (_connectInProgress) return;
           if (_isTranslating && !_isStopping) {
             _handleUnexpectedDisconnect();
           } else {
@@ -160,6 +175,7 @@ class TranslationProvider extends ChangeNotifier {
           }
           break;
         case TranslationConnectionState.error:
+          if (_connectInProgress) return;
           if (_isTranslating && !_isStopping) {
             _handleUnexpectedDisconnect();
           } else {
@@ -306,38 +322,51 @@ class TranslationProvider extends ChangeNotifier {
     }
   }
 
+  /// The connection was lost while translating: reconnect within the session, with growing
+  /// waits, and stop only after [maxReconnectAttempts] failed attempts in a row.
   Future<void> _handleUnexpectedDisconnect() async {
-    if (!_isTranslating || _isStopping) return;
-
-    if (_reconnectAttempts < maxReconnectAttempts) {
-      _reconnectAttempts++;
-      _status = TranslationStatus.reconnecting;
-      notifyListeners();
-
-      await Future.delayed(Duration(seconds: _reconnectAttempts));
-      if (_isTranslating && !_isStopping) {
-        try {
-          final apiKey = await settingsRepository.getApiKey();
-          final targetLanguage = await settingsRepository.getTargetLanguage();
-          final voice = await settingsRepository.getVoice();
-          if (apiKey != null && apiKey.isNotEmpty) {
-            await translationService.connect(
-              apiKey: apiKey.trim(),
-              targetLanguage: targetLanguage,
-              voice: voice,
-              enableSourceTranscription: _enableSourceTranscription,
-              newSession: false,
-              sourceLanguage: await _sourceLanguageHint(),
-              glossary: await _buildGlossary(targetLanguage),
-              speechEnabled: _speechEnabled && _ttsEngine == 'soniox',
-            );
-            _reconnectAttempts = 0;
-            return;
-          }
-        } catch (e) {
-          AppLogger.error('Reconnect failed: $e', tag: 'TranslationProvider');
-        }
+    if (!_isTranslating || _isStopping || _reconnecting) return;
+    _reconnecting = true;
+    try {
+      final connectedAt = _connectedAt;
+      if (connectedAt != null && DateTime.now().difference(connectedAt) >= stableConnection) {
+        _reconnectAttempts = 0;
       }
+      _connectedAt = null;
+
+      while (_reconnectAttempts < maxReconnectAttempts) {
+        _reconnectAttempts++;
+        _status = TranslationStatus.reconnecting;
+        notifyListeners();
+
+        await Future.delayed(reconnectDelay(_reconnectAttempts));
+        if (!_isTranslating || _isStopping) return;
+
+        final apiKey = await settingsRepository.getApiKey();
+        if (apiKey == null || apiKey.isEmpty) break;
+        final targetLanguage = await settingsRepository.getTargetLanguage();
+        _connectInProgress = true;
+        try {
+          await translationService.connect(
+            apiKey: apiKey.trim(),
+            targetLanguage: targetLanguage,
+            voice: await settingsRepository.getVoice(),
+            enableSourceTranscription: _enableSourceTranscription,
+            newSession: false,
+            sourceLanguage: await _sourceLanguageHint(),
+            glossary: await _buildGlossary(targetLanguage),
+            speechEnabled: _speechEnabled && _ttsEngine == 'soniox',
+          );
+          return; // a loss right after this continues the attempt count (see stableConnection)
+        } catch (e) {
+          AppLogger.error('Reconnect attempt $_reconnectAttempts failed: $e', tag: 'TranslationProvider');
+        } finally {
+          _connectInProgress = false;
+        }
+        if (!_isTranslating || _isStopping) return;
+      }
+    } finally {
+      _reconnecting = false;
     }
 
     _status = TranslationStatus.disconnected;
@@ -364,6 +393,7 @@ class TranslationProvider extends ChangeNotifier {
 
   Future<void> startTranslation() async {
     _reconnectAttempts = 0;
+    _connectedAt = null;
     _liveSince = null;
     _isStopping = false;
 
@@ -425,6 +455,7 @@ class TranslationProvider extends ChangeNotifier {
       await playoutScheduler.start();
 
       // Start network connection
+      _connectInProgress = true;
       await translationService.connect(
         apiKey: apiKey.trim(),
         targetLanguage: targetLanguage,
@@ -436,6 +467,7 @@ class TranslationProvider extends ChangeNotifier {
         // Soniox TTS only while reading aloud (the onboard engine speaks locally).
         speechEnabled: _speechEnabled && _ttsEngine == 'soniox',
       );
+      _connectInProgress = false;
 
       // Start audio recording and stream chunks to network continuously.
       // The foreground service keeps the mic alive with the screen off / app in background.
@@ -451,6 +483,7 @@ class TranslationProvider extends ChangeNotifier {
         _micRecorder?.add(chunk);
       });
     } catch (e) {
+      _connectInProgress = false;
       _status = TranslationStatus.startFailed;
       _statusError = e.toString();
       _isTranslating = false;

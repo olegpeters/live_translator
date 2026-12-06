@@ -33,6 +33,12 @@ class FakeWebSocketChannel implements WebSocketChannel {
   @override
   WebSocketSink get sink => fakeSink;
 
+  /// Handshake result; replace with a failing future to simulate a connection that never opens.
+  Future<void> readyFuture = Future<void>.value();
+
+  @override
+  Future<void> get ready => readyFuture;
+
   @override
   int? get closeCode => null;
 
@@ -553,6 +559,87 @@ void main() {
       expect(deltas.single.bytes, isEmpty);
       expect(deltas.single.isLastInStream, isFalse);
       await sub.cancel();
+    });
+
+    test('connect fails when the handshake fails (no false "connected")', () async {
+      final states = <TranslationConnectionState>[];
+      final sub = service.onStateChanged.listen(states.add);
+      sttChannel.readyFuture = Future<void>.error(StateError('no network'))..ignore();
+      await expectLater(service.connect(apiKey: 'k', targetLanguage: 'ru'), throwsStateError);
+      await pump();
+      expect(states, isNot(contains(TranslationConnectionState.connected)));
+      expect(service.currentState, TranslationConnectionState.error);
+      await sub.cancel();
+    });
+
+    test('TTS reconnect delay doubles from 0.3 s up to 5 s with ±20 % jitter', () {
+      Duration d(int attempt, double jitter) =>
+          SonioxRealtimeTranslationService.ttsReconnectDelay(attempt, jitter: jitter);
+      expect([for (var a = 1; a <= 7; a++) d(a, 0.5).inMilliseconds], [300, 600, 1200, 2400, 4800, 5000, 5000]);
+      expect(d(1, 0.0).inMilliseconds, 240);
+      expect(d(1, 1.0).inMilliseconds, 360);
+      expect(d(1000, 1.0).inMilliseconds, 6000);
+    });
+
+    test('TTS connection is replaced whenever it drops, more than five times per session', () async {
+      final ttsChannels = <FakeWebSocketChannel>[];
+      final svc = SonioxRealtimeTranslationService(
+        channelFactory: (uri, headers) {
+          if (uri.host.contains('stt-rt')) return sttChannel;
+          ttsChannels.add(FakeWebSocketChannel());
+          return ttsChannels.last;
+        },
+      );
+      await svc.connect(apiKey: 'k', targetLanguage: 'ru');
+      for (var drop = 1; drop <= 7; drop++) {
+        final dropped = ttsChannels.last;
+        // The connection delivered something, so the next loss starts with the shortest wait.
+        dropped.serverSend({'stream_id': 'unknown', 'terminated': true});
+        await pump();
+        await dropped.incoming.close(); // server / network closes the connection
+        await Future<void>.delayed(const Duration(milliseconds: 450));
+        expect(ttsChannels, hasLength(drop + 1), reason: 'drop $drop');
+      }
+      // A stream opened now goes to the newest connection.
+      sendTranslation(sttChannel, 'Hallo. ');
+      sendEnd(sttChannel);
+      await pump();
+      expect(ttsChannels.last.jsonSent.any((m) => m['text'] == 'Hallo.'), isTrue);
+      await svc.dispose();
+      for (final c in ttsChannels) {
+        await c.incoming.close();
+      }
+    });
+
+    test('TTS reconnect keeps trying while the handshake fails and re-sends unspoken streams', () async {
+      final ttsChannels = <FakeWebSocketChannel>[];
+      var failing = false;
+      final svc = SonioxRealtimeTranslationService(
+        channelFactory: (uri, headers) {
+          if (uri.host.contains('stt-rt')) return sttChannel;
+          final c = FakeWebSocketChannel();
+          if (failing) c.readyFuture = Future<void>.error(StateError('no network'))..ignore();
+          ttsChannels.add(c);
+          return c;
+        },
+      );
+      await svc.connect(apiKey: 'k', targetLanguage: 'ru');
+      sendTranslation(sttChannel, 'Noch nicht gesprochen. ');
+      sendEnd(sttChannel);
+      await pump();
+
+      failing = true;
+      await ttsChannels.first.incoming.close();
+      await Future<void>.delayed(const Duration(milliseconds: 1300)); // attempts after ~0.3 s and ~0.6 s fail
+      expect(ttsChannels.length, greaterThanOrEqualTo(3));
+      failing = false;
+      await Future<void>.delayed(const Duration(milliseconds: 1600)); // next attempt (~1.2 s) succeeds
+      final texts = ttsChannels.last.jsonSent.where((m) => m.containsKey('text')).map((m) => m['text']);
+      expect(texts, ['Noch nicht gesprochen.']);
+      await svc.dispose();
+      for (final c in ttsChannels) {
+        await c.incoming.close();
+      }
     });
 
     test('non-final tokens are provisional and replaced, final tokens appended once', () async {

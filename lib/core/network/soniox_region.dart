@@ -31,13 +31,27 @@ enum SonioxRegion {
   }
 }
 
+/// WebSocket ping interval (native only): a connection whose peer stops answering, e.g. after a
+/// switch between Wi-Fi and mobile data, is closed after one to two intervals instead of
+/// hanging until the TCP timeout.
+const Duration sonioxPingInterval = Duration(seconds: 8);
+
+/// Longest wait for the WebSocket handshake.
+const Duration sonioxConnectTimeout = Duration(seconds: 8);
+
 /// Opens a Soniox WebSocket. Native: `Authorization: Bearer` header; web: subprotocols
 /// (browsers cannot set headers). The key is never sent in a config payload.
+/// The connection is only established once [WebSocketChannel.ready] completes.
 WebSocketChannel openSonioxChannel(Uri uri, String apiKey, {WebSocketChannelFactory? factory}) {
   final headers = {'Authorization': 'Bearer $apiKey'};
   if (factory != null) return factory(uri, headers);
   if (kIsWeb) return WebSocketChannel.connect(uri, protocols: ['soniox-api-key', apiKey]);
-  return IOWebSocketChannel.connect(uri, headers: headers);
+  return IOWebSocketChannel.connect(
+    uri,
+    headers: headers,
+    pingInterval: sonioxPingInterval,
+    connectTimeout: sonioxConnectTimeout,
+  );
 }
 
 /// Result of checking an API key against the Soniox regions.
