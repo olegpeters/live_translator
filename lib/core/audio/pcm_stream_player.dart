@@ -21,6 +21,10 @@ class PcmOutputStatus {
   /// Segment (TTS stream) currently audible, if known.
   final String? segmentId;
 
+  /// Times the device buffer ran empty since start (0 where the platform doesn't report it).
+  /// This also happens at every natural pause, so only its timing is meaningful.
+  final int deviceUnderruns;
+
   const PcmOutputStatus({
     required this.playedFrames,
     required this.writtenFrames,
@@ -28,6 +32,7 @@ class PcmOutputStatus {
     required this.sampleRate,
     this.speed = 1.0,
     this.segmentId,
+    this.deviceUnderruns = 0,
   });
 
   double get queuedSeconds => queuedFrames / sampleRate;
@@ -90,6 +95,7 @@ class AndroidPcmStreamPlayer implements PcmOutput {
         sampleRate: _sampleRate,
         speed: (event['speed'] as num?)?.toDouble() ?? 1.0,
         segmentId: event['segmentId'] as String?,
+        deviceUnderruns: (event['underruns'] as num?)?.toInt() ?? 0,
       );
       _last = status;
       _framesSinceStatus = 0;
