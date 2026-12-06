@@ -95,6 +95,21 @@ Pipeline: Mic (`AudioService`, record) → Soniox STT + translation (`SonioxReal
   the home screen localizes it. `LogReport.share` takes the localized subject/text from the caller.
 - Android notification texts: `android/app/src/main/res/values*/strings.xml`.
 
-## 9. Glossaries
+## 9. Logging (`AppLogger`)
+- In-memory session log, shown in the log viewer and attached to bug reports (also from release builds). Warnings
+  and errors have their own buffer (1000) so they survive when routine entries (4000) roll over in long sessions.
+- **Budget: about two routine lines per sentence, nothing per token, text piece, audio chunk or mic frame.**
+  Per sentence: `TTS stream-N: …` (`TtsStreamManager._logSummary`: text pieces and longest gap between them, first
+  audio, audio arrival, retries/errors, how it ended) and `stream-N: played …` (`PlayoutScheduler._logSummary`:
+  `text→audible`, state at start, needed vs. learned start delay, backlog, speed, underruns).
+- Once a minute and at stop: `Session stats: …` (`TranslationProvider._logStats`) with the totals; mic diagnostics
+  (`MicDiag`) also once a minute.
+- Anything abnormal is a warning or error (lost connections, stalls, retries, underruns, dropped or discarded
+  audio). Things that repeat during an outage are logged once per outage (mic buffering, deferred TTS text) or
+  thinned out (failed reconnect attempts: the first three, then every 10th).
+- No original-language text ever; translated text only in debug builds (in the `TTS stream-N` line).
+- New measurements belong in one of the summary lines or the session stats, not in a new per-event line.
+
+## 10. Glossaries
 - Presets live in `assets/glossary/*.txt` (bundled). New presets: follow `docs/glossary_template.txt`
   (format, content rules, how to register the preset and test it).

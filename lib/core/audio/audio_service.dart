@@ -254,7 +254,8 @@ class AudioService {
     _micDiagWindowStart ??= now;
     _micDiag[isPlaybackActive?.call() ?? false]!.add(rms, samples);
 
-    if (now.difference(_micDiagWindowStart!).inMilliseconds < 2000) return;
+    // One line per minute: enough to see whether the mic level drops while TTS plays.
+    if (now.difference(_micDiagWindowStart!).inSeconds < 60) return;
     String fmt(_MicStats s) => s.samples == 0
         ? '-'
         : 'avg ${s.avgDbfs.toStringAsFixed(1)} dBFS, peak ${s.peakDbfs.toStringAsFixed(1)} dBFS, '

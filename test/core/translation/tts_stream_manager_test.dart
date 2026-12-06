@@ -11,6 +11,7 @@ void main() {
   late List<TtsAudioEvent> announced; // stream announcements (no audio, not last)
   late TtsStreamManager mgr;
   late int stalls;
+  late List<(String, bool)> logged; // (message, warning)
 
   /// [unplayed]: streams whose audio playout has not started (and can therefore drop).
   void setUpMgr({Set<String> unplayed = const {}}) {
@@ -18,7 +19,9 @@ void main() {
     audio = [];
     announced = [];
     stalls = 0;
+    logged = [];
     mgr = TtsStreamManager(
+      log: (m, {bool warning = false}) => logged.add((m, warning)),
       send: sent.add,
       configFor: (id) => {'stream_id': id, 'model': 'tts-rt-v2'},
       onAudio: (e) => (e.bytes.isEmpty && !e.isLast ? announced : audio).add(e),
@@ -211,6 +214,40 @@ void main() {
       async.elapse(const Duration(milliseconds: 1500));
       mgr.handleMessage(audioMsg('stream-2', end: true));
       expect(mgr.stallTimeout, const Duration(milliseconds: 4500));
+      mgr.dispose();
+    });
+  });
+
+  test('log: one line per stream with text and audio arrival, nothing per piece or chunk', () {
+    fakeAsync((async) {
+      setUpMgr();
+      mgr.sendPiece(const TextPiece('Eins zwei '));
+      async.elapse(const Duration(milliseconds: 400));
+      mgr.handleMessage(audioMsg('stream-2'));
+      async.elapse(const Duration(milliseconds: 1200));
+      mgr.sendPiece(const TextPiece('drei.', isEnd: true));
+      async.elapse(const Duration(milliseconds: 300));
+      mgr.handleMessage(audioMsg('stream-2', end: true));
+      expect(logged, isEmpty);
+      mgr.handleMessage({'stream_id': 'stream-2', 'terminated': true});
+
+      expect(logged, hasLength(1));
+      final (line, warning) = logged.single;
+      expect(warning, isFalse);
+      expect(line, startsWith('TTS stream-2: 15 chars in 2 pieces over 1.60s (max gap 1.60s), '
+          'first audio after 0.40s, 0.00s audio in 2 chunks over 1.50s, terminated'));
+      mgr.dispose();
+    });
+  });
+
+  test('log: a stream that ends abnormally is a warning', () {
+    fakeAsync((async) {
+      setUpMgr();
+      mgr.sendPiece(const TextPiece('Hallo.', isEnd: true));
+      async.elapse(TtsStreamManager.endFallbackTimeout);
+      final summary = logged.where((l) => l.$1.startsWith('TTS stream-2:')).single;
+      expect(summary.$1, contains('no audio, no termination within 8s'));
+      expect(summary.$2, isTrue);
       mgr.dispose();
     });
   });

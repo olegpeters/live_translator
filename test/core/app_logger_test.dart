@@ -44,6 +44,22 @@ void main() {
     expect(exportedText, contains('[ERROR] [Network] Sample event 2'));
   });
 
+  test('warnings and errors survive when routine entries roll over; order stays chronological', () {
+    AppLogger.warning('early problem');
+    for (var i = 0; i < AppLogger.maxRoutineEntries + 10; i++) {
+      AppLogger.info('routine $i');
+    }
+    AppLogger.error('late problem');
+
+    final logs = AppLogger.logs;
+    expect(logs.length, AppLogger.maxRoutineEntries + 2);
+    expect(logs.first.message, 'early problem');
+    expect(logs[1].message, 'routine 10'); // the 10 oldest routine entries were dropped
+    expect(logs.last.message, 'late problem');
+    expect(AppLogger.droppedRoutineEntries, 10);
+    expect(AppLogger.exportFormattedLog(), contains('Dropped (buffer full): 10 oldest routine entries'));
+  });
+
   test('AppLogger clear removes all entries', () {
     AppLogger.info('Line 1');
     AppLogger.info('Line 2');

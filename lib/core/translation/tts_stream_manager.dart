@@ -49,6 +49,17 @@ class _TtsStream {
   /// Last config / text sent or message received (stall detection).
   DateTime? lastActivity;
   bool latencyReported = false;
+
+  // --- for the one log line written when the stream is removed
+  int pieces = 0;
+  final List<int> errors = [];
+  DateTime? lastTextAt;
+  int maxTextGapMs = 0;
+  double? firstAudioSeconds;
+  int audioBytes = 0;
+  int audioChunks = 0;
+  DateTime? firstAudioAt;
+  DateTime? lastAudioAt;
   Timer? endFallback;
 
   _TtsStream(this.id, this.index);
@@ -82,7 +93,7 @@ class TtsStreamManager {
   final void Function(Map<String, dynamic> message) send;
   final Map<String, dynamic> Function(String streamId) configFor;
   final void Function(TtsAudioEvent event) onAudio;
-  final void Function(String message) log;
+  final void Function(String message, {bool warning}) log;
 
   /// Drops the audio playout holds for a stream if none of it was played yet (returns true).
   final bool Function(String streamId) discardUnplayed;
@@ -103,10 +114,10 @@ class TtsStreamManager {
     required this.send,
     required this.configFor,
     required this.onAudio,
-    void Function(String message)? log,
+    void Function(String message, {bool warning})? log,
     bool Function(String streamId)? discardUnplayed,
     this.onStalled,
-  })  : log = log ?? ((_) {}),
+  })  : log = log ?? ((_, {bool warning = false}) {}),
         discardUnplayed = discardUnplayed ?? ((_) => false);
 
   /// Silence tolerated from a stream whose text is complete: 3x the last measured TTS latency
@@ -168,7 +179,17 @@ class TtsStreamManager {
       }
     }
 
-    stream.firstTextAt ??= clock.now();
+    final now = clock.now();
+    stream.firstTextAt ??= now;
+    if (piece.text.isNotEmpty) {
+      final last = stream.lastTextAt;
+      if (last != null) {
+        final gapMs = now.difference(last).inMilliseconds;
+        if (gapMs > stream.maxTextGapMs) stream.maxTextGapMs = gapMs;
+      }
+      stream.lastTextAt = now;
+      stream.pieces++;
+    }
     stream.text.write(piece.text);
     if (piece.isEnd) {
       stream.textEnded = true;
@@ -196,9 +217,6 @@ class TtsStreamManager {
 
   void _sendText(_TtsStream stream, String text, bool end) {
     if (text.isEmpty && !end) return;
-    // Release builds never log translated text (privacy policy: log holds no translations).
-    final shown = kReleaseMode ? '${text.length} chars' : '"$text"';
-    log('Sending text to TTS (${stream.id}): $shown (textEnd: $end)');
     stream.lastActivity = clock.now();
     send({'stream_id': stream.id, 'text': text, 'text_end': end});
   }
@@ -206,9 +224,8 @@ class TtsStreamManager {
   void _armEndFallback(_TtsStream stream) {
     stream.endFallback?.cancel();
     stream.endFallback = Timer(endFallbackTimeout, () {
-      log('TTS ${stream.id}: no termination within ${endFallbackTimeout.inSeconds}s; ending it');
       _emitEnd(stream);
-      _remove(stream);
+      _remove(stream, reason: 'no termination within ${endFallbackTimeout.inSeconds}s');
     });
   }
 
@@ -233,7 +250,9 @@ class TtsStreamManager {
 
     final errorCode = (msg['error_code'] as num?)?.toInt();
     if (errorCode != null) {
-      log('Soniox TTS error ($id): $errorCode ${msg['error_type'] ?? ''} - ${msg['error_message'] ?? ''}');
+      log('Soniox TTS error ($id): $errorCode ${msg['error_type'] ?? ''} - ${msg['error_message'] ?? ''}',
+          warning: true);
+      stream.errors.add(errorCode);
       if (retryableErrors.contains(errorCode) && stream.retries < maxRetries && _restartable(stream)) {
         stream.retryPending = true;
         stream.retries++;
@@ -254,9 +273,13 @@ class TtsStreamManager {
         stream.latencyReported = true;
         latency = clock.now().difference(stream.firstTextAt!).inMilliseconds / 1000.0;
         _lastLatencySeconds = latency;
-        log('Measured TTS latency for ${stream.id}: ${latency.toStringAsFixed(2)} s');
+        stream.firstAudioSeconds = latency;
       }
       stream.audioReceived = true;
+      stream.audioBytes += bytes.length;
+      stream.audioChunks++;
+      stream.firstAudioAt ??= clock.now();
+      stream.lastAudioAt = clock.now();
       _stallStrikes = 0;
       if (stream.textEnded) _armEndFallback(stream);
       _emitAudio(stream, bytes, isLast: audioEnd, latency: latency);
@@ -278,9 +301,8 @@ class TtsStreamManager {
         });
         return;
       }
-      log('TTS stream finished (${stream.id})');
       _emitEnd(stream);
-      _remove(stream);
+      _remove(stream, reason: stream.errors.isEmpty ? 'terminated' : 'ended after error');
     }
   }
 
@@ -288,9 +310,11 @@ class TtsStreamManager {
   void onConnectionReset() {
     for (final stream in _streams.values.toList()) {
       if (!_restartable(stream)) {
-        log('TTS reconnect: ending ${stream.id} (${stream.endEmitted ? 'audio complete' : 'partial audio already playing'})');
+        final complete = stream.endEmitted;
         _emitEnd(stream);
-        _remove(stream, configureNext: false);
+        _remove(stream,
+            configureNext: false,
+            reason: complete ? 'connection replaced, audio was complete' : 'cut off by connection loss while playing');
         if (identical(_open, stream)) _open = null;
       } else {
         stream.configured = false;
@@ -311,6 +335,10 @@ class TtsStreamManager {
     log('TTS ${stream.id}: partial audio not played yet, discarded; synthesizing the sentence again');
     stream.audioReceived = false;
     stream.chunkCounter = 0;
+    stream.audioBytes = 0;
+    stream.audioChunks = 0;
+    stream.firstAudioAt = null;
+    stream.lastAudioAt = null;
     return true;
   }
 
@@ -338,7 +366,8 @@ class TtsStreamManager {
     if (stalled.isNotEmpty) {
       _stallStrikes++;
       log('TTS stalled: no message for ${stalled.map((s) => s.id).join(', ')} within '
-          '${timeout.inMilliseconds} ms (stall $_stallStrikes in a row)');
+          '${timeout.inMilliseconds} ms (stall $_stallStrikes in a row)',
+          warning: true);
       for (final s in _watched) {
         s.lastActivity = now; // one report per stall; the replaced connection starts anew
       }
@@ -365,8 +394,9 @@ class TtsStreamManager {
     _emitAudio(stream, Uint8List(0), isLast: true);
   }
 
-  void _remove(_TtsStream stream, {bool configureNext = true}) {
+  void _remove(_TtsStream stream, {bool configureNext = true, required String reason}) {
     stream.endFallback?.cancel();
+    _logSummary(stream, reason);
     _streams.remove(stream.id);
     _waiting.remove(stream);
     if (identical(_open, stream)) _open = null;
@@ -378,6 +408,29 @@ class TtsStreamManager {
     while (_waiting.isNotEmpty && activeStreamCount < maxConcurrentStreams) {
       _configure(_waiting.removeAt(0));
     }
+  }
+
+  /// One line per stream: how the text arrived (pieces, longest gap between them), how the
+  /// audio arrived, and how it ended. Translated text only in debug builds (privacy policy:
+  /// the log of a release build holds no translations).
+  void _logSummary(_TtsStream stream, String reason) {
+    String secs(Duration d) => (d.inMilliseconds / 1000.0).toStringAsFixed(2);
+    final first = stream.firstTextAt, lastText = stream.lastTextAt;
+    final textSpan = first != null && lastText != null ? lastText.difference(first) : Duration.zero;
+    final text = '${stream.text.length} chars in ${stream.pieces} piece${stream.pieces == 1 ? '' : 's'}'
+        '${stream.pieces > 1 ? ' over ${secs(textSpan)}s (max gap ${secs(Duration(milliseconds: stream.maxTextGapMs))}s)' : ''}';
+    final firstAudio = stream.firstAudioAt, lastAudio = stream.lastAudioAt;
+    final audio = firstAudio == null || lastAudio == null
+        ? 'no audio'
+        : 'first audio after ${stream.firstAudioSeconds?.toStringAsFixed(2) ?? '?'}s, '
+            '${(stream.audioBytes / 48000.0).toStringAsFixed(2)}s audio in ${stream.audioChunks} chunks '
+            'over ${secs(lastAudio.difference(firstAudio))}s';
+    final problems = '${stream.retries > 0 ? ', retries ${stream.retries}' : ''}'
+        '${stream.errors.isNotEmpty ? ', errors ${stream.errors.join('/')}' : ''}';
+    log(
+      'TTS ${stream.id}: $text, $audio$problems, $reason${kReleaseMode ? '' : ' "${stream.text}"'}',
+      warning: reason != 'terminated',
+    );
   }
 
   void dispose() => resetSession();

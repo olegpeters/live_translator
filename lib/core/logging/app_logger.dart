@@ -1,3 +1,5 @@
+import 'dart:collection';
+
 import 'package:flutter/foundation.dart';
 
 enum LogLevel { debug, info, warning, error }
@@ -10,7 +12,11 @@ class LogEntry {
   final Object? error;
   final StackTrace? stackTrace;
 
+  /// Position in the session log (entries of both buffers are merged by it).
+  final int sequence;
+
   LogEntry({
+    this.sequence = 0,
     required this.timestamp,
     required this.level,
     required this.tag,
@@ -56,10 +62,22 @@ class LogEntry {
   }
 }
 
+/// In-memory session log (shown in the log viewer, attached to bug reports).
+///
+/// Warnings and errors are kept in their own buffer: in a long session the routine entries
+/// roll over, but what went wrong stays available from the start of the session.
 class AppLogger {
   static final DateTime sessionStart = DateTime.now();
-  static final List<LogEntry> _logs = [];
-  static const int _maxEntries = 2500;
+
+  /// Routine entries (debug, info) / problems (warning, error) kept; older ones are dropped.
+  static const int maxRoutineEntries = 4000;
+  static const int maxProblemEntries = 1000;
+
+  static final ListQueue<LogEntry> _routine = ListQueue();
+  static final ListQueue<LogEntry> _problems = ListQueue();
+  static int _sequence = 0;
+  static int _droppedRoutine = 0;
+  static int _droppedProblems = 0;
 
   /// ValueNotifier that emits total entry count whenever logs are added or cleared.
   static final ValueNotifier<int> logCountNotifier = ValueNotifier<int>(0);
@@ -73,6 +91,7 @@ class AppLogger {
     StackTrace? stackTrace,
   }) {
     final entry = LogEntry(
+      sequence: _sequence++,
       timestamp: DateTime.now(),
       level: level,
       tag: tag,
@@ -81,12 +100,21 @@ class AppLogger {
       stackTrace: stackTrace,
     );
 
-    _logs.add(entry);
-    if (_logs.length > _maxEntries) {
-      _logs.removeAt(0);
+    if (level == LogLevel.warning || level == LogLevel.error) {
+      _problems.add(entry);
+      if (_problems.length > maxProblemEntries) {
+        _problems.removeFirst();
+        _droppedProblems++;
+      }
+    } else {
+      _routine.add(entry);
+      if (_routine.length > maxRoutineEntries) {
+        _routine.removeFirst();
+        _droppedRoutine++;
+      }
     }
 
-    logCountNotifier.value = _logs.length;
+    logCountNotifier.value = _routine.length + _problems.length;
 
     if (kDebugMode) {
       debugPrint(entry.toFormattedString());
@@ -153,30 +181,56 @@ class AppLogger {
     );
   }
 
-  /// Get unmodifiable list of log entries since session start.
-  static List<LogEntry> get logs => List.unmodifiable(_logs);
+  /// Log entries of this session in chronological order (unmodifiable).
+  static List<LogEntry> get logs {
+    final merged = <LogEntry>[];
+    final a = _routine.iterator, b = _problems.iterator;
+    var hasA = a.moveNext(), hasB = b.moveNext();
+    while (hasA || hasB) {
+      if (hasA && (!hasB || a.current.sequence < b.current.sequence)) {
+        merged.add(a.current);
+        hasA = a.moveNext();
+      } else {
+        merged.add(b.current);
+        hasB = b.moveNext();
+      }
+    }
+    return List.unmodifiable(merged);
+  }
+
+  /// Entries dropped because a buffer was full (routine / warnings and errors).
+  static int get droppedRoutineEntries => _droppedRoutine;
+  static int get droppedProblemEntries => _droppedProblems;
 
   /// Clear all stored log entries for this session.
   static void clear() {
-    _logs.clear();
+    _routine.clear();
+    _problems.clear();
+    _droppedRoutine = 0;
+    _droppedProblems = 0;
     logCountNotifier.value = 0;
   }
 
   /// Generate full formatted text string for export.
   static String exportFormattedLog() {
     final now = DateTime.now();
+    final entries = logs;
     final buffer = StringBuffer();
     buffer.writeln('==================================================');
     buffer.writeln('Auditorium App Log');
     buffer.writeln('App Launch: ${LogEntry._formatTimestamp(sessionStart)}');
     buffer.writeln('Export Time: ${LogEntry._formatTimestamp(now)}');
-    buffer.writeln('Total Log Entries: ${_logs.length}');
+    buffer.writeln('Total Log Entries: ${entries.length}');
+    if (_droppedRoutine > 0 || _droppedProblems > 0) {
+      buffer.writeln('Dropped (buffer full): $_droppedRoutine oldest routine entries, '
+          '$_droppedProblems oldest warnings/errors');
+    }
     buffer.writeln('==================================================\n');
 
-    if (_logs.isEmpty) {
+    if (entries.isEmpty) {
       buffer.writeln('(Keine Log-Einträge vorhanden)');
     } else {
-      for (final entry in _logs) {
+      for (final entry in entries) {
         buffer.writeln(entry.toFormattedString());
       }
     }

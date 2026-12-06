@@ -107,6 +107,15 @@ class _Segment {
   /// Arrival of the first audio after the segment ran dry.
   DateTime? rebufferSince;
   bool fadeInNext = false;
+
+  // --- for the one log line written when the segment is finished
+  /// When the segment became known (announcement = first text sent to TTS).
+  final DateTime createdAt = clock.now();
+  double textToAudible = 0, startWaited = 0, startBuffered = 0, startBacklog = 0;
+  bool startComplete = false;
+  double startSpeed = 1, startPauseScale = 1;
+  double? need, targetBefore, targetAfter;
+  int underruns = 0;
   Uint8List? heldSilence;
   SegmentBoundary boundary = SegmentBoundary.sentence;
 
@@ -199,6 +208,8 @@ class PlayoutScheduler {
   int _lateSegmentsDropped = 0;
   String? _lastLateSegmentId;
   int _underruns = 0;
+  int _segmentsPlayed = 0;
+  double _playedSeconds = 0;
   int _deviceUnderruns = 0;
   int _feedUnderruns = 0;
   double _ttsLatencySeconds = 0.0;
@@ -236,6 +247,12 @@ class PlayoutScheduler {
   bool get isPreRolling => _waitingForStart;
   double get ttsLatencySeconds => _ttsLatencySeconds;
   bool get hasRecentLateDrop => _hasRecentLateDrop;
+
+  /// Totals since the last reset, for the periodic session statistics in the log.
+  String get statsSummary => '$_segmentsPlayed segments, ${_playedSeconds.toStringAsFixed(0)}s played, '
+      'underruns $_underruns (feed $_feedUnderruns), late dropped $_lateSegmentsDropped, '
+      'target ${_targetDelaySeconds.toStringAsFixed(2)}s, backlog ${backlogSeconds.toStringAsFixed(1)}s, '
+      'speed ${_speed.toStringAsFixed(2)}x';
 
   /// Audio waiting in the scheduler (not yet handed to the output).
   double get queuedSeconds => _segments.values.fold(0.0, (s, seg) => s + seg.pendingSeconds);
@@ -302,6 +319,8 @@ class PlayoutScheduler {
     _lateSegmentsDropped = 0;
     _lastLateSegmentId = null;
     _underruns = 0;
+    _segmentsPlayed = 0;
+    _playedSeconds = 0;
     _feedUnderruns = 0;
     _ttsLatencySeconds = 0.0;
     _hasRecentLateDrop = false;
@@ -363,7 +382,7 @@ class PlayoutScheduler {
     final seg = _segmentsById[streamId];
     if (seg == null || seg.started) return false;
     AppLogger.info(
-      'PlayoutScheduler $streamId: ${seg.pendingSeconds.toStringAsFixed(2)}s of unplayed audio '
+      '$streamId: ${seg.pendingSeconds.toStringAsFixed(2)}s of unplayed audio '
       'discarded (stream is synthesized again)',
       tag: 'PlayoutScheduler',
     );
@@ -396,7 +415,7 @@ class PlayoutScheduler {
       _notifyStatus();
     });
     AppLogger.warning(
-      'PlayoutScheduler late audio for already finished segment ${delta.streamId}; dropped',
+      'late audio for already finished segment ${delta.streamId}; dropped',
       tag: 'PlayoutScheduler',
     );
   }
@@ -409,7 +428,7 @@ class PlayoutScheduler {
       // The device buffer also runs empty at every natural pause; only this case is a fault.
       _feedUnderruns++;
       AppLogger.warning(
-        'PlayoutScheduler device underrun with ${current.pendingSeconds.toStringAsFixed(2)}s of '
+        'device underrun with ${current.pendingSeconds.toStringAsFixed(2)}s of '
         '${current.id} ready (feeding stalled; total $_feedUnderruns)',
         tag: 'PlayoutScheduler',
       );
@@ -420,9 +439,10 @@ class PlayoutScheduler {
         current.starving = true;
         current.rebuffering = true;
         current.rebufferSince = null;
+        current.underruns++;
         _underruns++;
         AppLogger.warning(
-          'PlayoutScheduler underrun: segment ${current.id} starved mid-segment '
+          'underrun: segment ${current.id} starved mid-segment '
           '(start delay ${_targetDelaySeconds.toStringAsFixed(2)}s too short)',
           tag: 'PlayoutScheduler',
         );
@@ -539,7 +559,7 @@ class PlayoutScheduler {
       return false;
     }
     AppLogger.warning(
-      'PlayoutScheduler segment ${seg.id} delivered no audio for ${waitedMs}ms without ending; moving on',
+      'segment ${seg.id} delivered no audio for ${waitedMs}ms without ending; moving on',
       tag: 'PlayoutScheduler',
     );
     _finishSegment(seg);
@@ -580,7 +600,7 @@ class PlayoutScheduler {
     seg.rebufferSince = null;
     seg.fadeInNext = true;
     AppLogger.info(
-      'PlayoutScheduler ${seg.id} continues after underrun (rebuffered ${buffered.toStringAsFixed(2)}s '
+      '${seg.id} continues after underrun (rebuffered ${buffered.toStringAsFixed(2)}s '
       'in ${waitedSeconds.toStringAsFixed(2)}s, wanted ${need.toStringAsFixed(2)}s, ended=${seg.ended})',
       tag: 'PlayoutScheduler',
     );
@@ -591,14 +611,15 @@ class PlayoutScheduler {
 
   void _startSegment(_Segment seg, DateTime now) {
     seg.started = true;
-    final waited = now.difference(seg.firstArrival ?? now).inMilliseconds / 1000.0;
-    AppLogger.info(
-      'PlayoutScheduler start ${seg.id} (waited ${waited.toStringAsFixed(2)}s, '
-      'buffered ${seg.pendingSeconds.toStringAsFixed(2)}s, ended=${seg.ended}, '
-      'target ${_targetDelaySeconds.toStringAsFixed(2)}s, backlog ${backlogSeconds.toStringAsFixed(2)}s, '
-      'speed ${_speed.toStringAsFixed(2)}x, pauses ${(_pauseScale * 100).round()}%)',
-      tag: 'PlayoutScheduler',
-    );
+    seg.startWaited = now.difference(seg.firstArrival ?? now).inMilliseconds / 1000.0;
+    seg.startBuffered = seg.pendingSeconds;
+    seg.startComplete = seg.ended;
+    seg.startBacklog = backlogSeconds;
+    seg.startSpeed = _speed;
+    seg.startPauseScale = _pauseScale;
+    // Its first sample is heard once the audio already handed to the output has played.
+    seg.textToAudible =
+        now.difference(seg.createdAt).inMilliseconds / 1000.0 + (_output?.queuedSeconds ?? 0.0) / _speed;
   }
 
   void _finishSegment(_Segment seg) {
@@ -607,6 +628,8 @@ class PlayoutScheduler {
     _lastFinishedIndex = math.max(_lastFinishedIndex ?? seg.index, seg.index);
     if (seg.started) {
       _pendingPauseBoundary = seg.boundary;
+      _segmentsPlayed++;
+      _playedSeconds += seg.emitted;
       _learnNeed(seg);
     }
     _logSummary(seg);
@@ -629,11 +652,9 @@ class PlayoutScheduler {
     final computed = (p90 + targetMargin).clamp(minTargetDelay, maxTargetDelay);
     // Asymmetric adaptation: raise immediately, lower gradually (max 15% per segment).
     _targetDelaySeconds = computed >= previous ? computed : math.max(computed, previous * targetDecay);
-    AppLogger.info(
-      'PlayoutScheduler ${seg.id} needed ${need.toStringAsFixed(2)}s start delay; '
-      'target ${previous.toStringAsFixed(2)}s -> ${_targetDelaySeconds.toStringAsFixed(2)}s',
-      tag: 'PlayoutScheduler',
-    );
+    seg.need = need;
+    seg.targetBefore = previous;
+    seg.targetAfter = _targetDelaySeconds;
   }
 
   // ------------------------------------------------------------------ catch-up
@@ -775,13 +796,27 @@ class PlayoutScheduler {
     _wakeAt = null;
   }
 
+  /// One line per segment with everything needed to judge the playout afterwards:
+  /// - `text→audible`: first text of the sentence sent to TTS until its audio is heard
+  ///   (TTS latency + start delay + waiting behind earlier segments);
+  /// - `start waited … (buffered …, complete|partial)`: state when playout began;
+  /// - `need`: start delay that would have been just enough; `target`: learned delay before→after.
   void _logSummary(_Segment seg) {
     if (seg.received == 0) return;
+    String f(double v) => v.toStringAsFixed(2);
+    if (!seg.started) {
+      AppLogger.info('${seg.id}: received ${f(seg.received)}s, not played', tag: 'PlayoutScheduler');
+      return;
+    }
     final unplayed = seg.received - seg.emitted;
     AppLogger.info(
-      'PlayoutScheduler stream summary ${seg.id}: received ${seg.received.toStringAsFixed(2)}s, '
-      'played ${seg.emitted.toStringAsFixed(2)}s'
-      '${unplayed.abs() > 0.001 ? ', unplayed ${unplayed.toStringAsFixed(2)}s' : ''}',
+      '${seg.id}: played ${f(seg.emitted)}s, text→audible ${f(seg.textToAudible)}s, '
+      'start waited ${f(seg.startWaited)}s (buffered ${f(seg.startBuffered)}s, '
+      '${seg.startComplete ? 'complete' : 'partial'})'
+      '${seg.need != null ? ', need ${f(seg.need!)}s, target ${f(seg.targetBefore!)}→${f(seg.targetAfter!)}s' : ''}'
+      ', backlog ${f(seg.startBacklog)}s, speed ${f(seg.startSpeed)}x, pauses ${(seg.startPauseScale * 100).round()}%'
+      '${seg.underruns > 0 ? ', underruns ${seg.underruns}' : ''}'
+      '${unplayed.abs() > 0.001 ? ', unplayed ${f(unplayed)}s' : ''}',
       tag: 'PlayoutScheduler',
     );
   }

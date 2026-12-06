@@ -54,6 +54,10 @@ class TranslationProvider extends ChangeNotifier {
   StreamSubscription? _bufferStatusSubscription;
   StreamSubscription? _speechReconnectingSubscription;
   DateTime _lastStatusNotify = DateTime.fromMillisecondsSinceEpoch(0);
+  Timer? _statsTimer;
+
+  /// Interval of the session statistics line in the log.
+  static const Duration statsLogInterval = Duration(minutes: 1);
 
   bool _isTranslating = false;
   TranslationStatus _status = TranslationStatus.idle;
@@ -333,6 +337,18 @@ class TranslationProvider extends ChangeNotifier {
 
   /// The connection was lost while translating: reconnect within the session, with growing
   /// waits, and stop only after [maxReconnectAttempts] failed attempts in a row.
+  /// One line with the session totals (connection, mic, playout): the routine per-sentence
+  /// lines roll over in long sessions, these show the trend.
+  void _logStats() {
+    final since = _liveSince;
+    final live = since == null ? '-' : '${DateTime.now().difference(since).inMinutes} min';
+    AppLogger.info(
+      'Session stats: live $live | ${translationService.statsSummary}'
+      '${_speechEnabled && _ttsEngine == 'soniox' ? ' | ${playoutScheduler.statsSummary}' : ''}',
+      tag: 'TranslationProvider',
+    );
+  }
+
   Future<void> _handleUnexpectedDisconnect() async {
     if (!_isTranslating || _isStopping || _reconnecting) return;
     _reconnecting = true;
@@ -345,6 +361,11 @@ class TranslationProvider extends ChangeNotifier {
 
       while (_reconnectAttempts < maxReconnectAttempts) {
         _reconnectAttempts++;
+        AppLogger.warning(
+          'Connection lost; reconnect attempt $_reconnectAttempts/$maxReconnectAttempts in '
+          '${reconnectDelay(_reconnectAttempts).inSeconds}s',
+          tag: 'TranslationProvider',
+        );
         _status = TranslationStatus.reconnecting;
         notifyListeners();
 
@@ -378,6 +399,7 @@ class TranslationProvider extends ChangeNotifier {
       _reconnecting = false;
     }
 
+    AppLogger.error('Giving up after $_reconnectAttempts reconnect attempts', tag: 'TranslationProvider');
     _status = TranslationStatus.disconnected;
     await stopTranslation();
   }
@@ -491,6 +513,8 @@ class TranslationProvider extends ChangeNotifier {
         translationService.sendAudioChunk(chunk);
         _micRecorder?.add(chunk);
       });
+      _statsTimer?.cancel();
+      _statsTimer = Timer.periodic(statsLogInterval, (_) => _logStats());
     } catch (e) {
       _connectInProgress = false;
       _status = TranslationStatus.startFailed;
@@ -538,6 +562,11 @@ class TranslationProvider extends ChangeNotifier {
 
     _sentenceInactivityTimer?.cancel();
     _sentenceInactivityTimer = null;
+    if (_statsTimer != null) {
+      _statsTimer!.cancel();
+      _statsTimer = null;
+      _logStats(); // final totals, before playout is reset
+    }
 
     playoutScheduler.flushPreRoll();
 
@@ -637,6 +666,7 @@ class TranslationProvider extends ChangeNotifier {
     _audioLevelSubscription?.cancel();
     _bufferStatusSubscription?.cancel();
     _speechReconnectingSubscription?.cancel();
+    _statsTimer?.cancel();
     playoutScheduler.dispose();
     onboardTtsService.stop();
     _enableWakeLock(false);
