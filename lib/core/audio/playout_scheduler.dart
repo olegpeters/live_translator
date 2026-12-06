@@ -356,6 +356,27 @@ class PlayoutScheduler {
     _feed();
   }
 
+  /// Drops the audio received for segment [streamId] if none of it was handed to the output
+  /// yet, so its TTS stream can be synthesized again as a whole. The segment keeps its place.
+  /// Returns false if it already plays (or is unknown): then nothing is dropped.
+  bool discardSegment(String streamId) {
+    final seg = _segmentsById[streamId];
+    if (seg == null || seg.started) return false;
+    AppLogger.info(
+      'PlayoutScheduler $streamId: ${seg.pendingSeconds.toStringAsFixed(2)}s of unplayed audio '
+      'discarded (stream is synthesized again)',
+      tag: 'PlayoutScheduler',
+    );
+    seg.pending.clear();
+    seg.arrivals.clear();
+    seg.received = 0;
+    seg.firstArrival = null;
+    seg.blockedSince = null;
+    seg.ended = false;
+    _feed();
+    return true;
+  }
+
   _Segment _createSegment(String id, int index) {
     final seg = _Segment(id, index);
     _segments[index] = seg;

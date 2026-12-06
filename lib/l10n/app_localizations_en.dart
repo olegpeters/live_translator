@@ -108,6 +108,9 @@ class AppLocalizationsEn extends AppLocalizations {
   String get statusActive => 'Live translation active';
 
   @override
+  String get statusSpeechReconnecting => 'Live – speech reconnecting…';
+
+  @override
   String get statusFinishing =>
       'Finishing translation (processing sentences)...';
 

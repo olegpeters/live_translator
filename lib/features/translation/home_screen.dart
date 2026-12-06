@@ -323,7 +323,7 @@ class _HomeScreenState extends State<HomeScreen> {
   String _statusText(AppLocalizations l, TranslationProvider provider) => switch (provider.status) {
     TranslationStatus.idle => l.statusIdle,
     TranslationStatus.connecting => l.statusConnecting,
-    TranslationStatus.active => l.statusActive,
+    TranslationStatus.active => provider.speechReconnecting ? l.statusSpeechReconnecting : l.statusActive,
     TranslationStatus.finishing => l.statusFinishing,
     TranslationStatus.connectionError => l.statusConnectionError,
     TranslationStatus.reconnecting => l.statusReconnecting(

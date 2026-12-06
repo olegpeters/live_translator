@@ -28,6 +28,7 @@
   "statusIdle": "Inactivo",
   "statusConnecting": "Conectando con Soniox...",
   "statusActive": "Traducción en directo activa",
+  "statusSpeechReconnecting": "En directo – reconectando la voz…",
   "statusFinishing": "Finalizando la traducción (procesando frases)...",
   "statusConnectionError": "Error de conexión",
   "statusReconnecting": "Conexión interrumpida (intento {attempt}/{max})...",

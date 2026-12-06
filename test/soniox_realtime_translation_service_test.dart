@@ -642,6 +642,115 @@ void main() {
       }
     });
 
+    group('STT and TTS connections are independent', () {
+      late List<FakeWebSocketChannel> sttChannels;
+      late List<FakeWebSocketChannel> ttsChannels;
+      late SonioxRealtimeTranslationService svc;
+
+      setUp(() {
+        sttChannels = [];
+        ttsChannels = [];
+        svc = SonioxRealtimeTranslationService(
+          channelFactory: (uri, headers) {
+            final c = FakeWebSocketChannel();
+            (uri.host.contains('stt-rt') ? sttChannels : ttsChannels).add(c);
+            return c;
+          },
+        );
+      });
+
+      tearDown(() async {
+        await svc.dispose();
+        for (final c in [...sttChannels, ...ttsChannels]) {
+          await c.incoming.close();
+        }
+      });
+
+      test('losing STT keeps the TTS connection: running sentences are delivered, reconnect reuses it', () async {
+        await svc.connect(apiKey: 'k', targetLanguage: 'ru');
+        final deltas = <AudioDelta>[];
+        final sub = svc.onAudioDelta.listen(deltas.add);
+        sendTranslation(sttChannels.last, 'Привет всем. ');
+        sendEnd(sttChannels.last);
+        await pump();
+        ttsChannels.single.serverSend({'stream_id': 'stream-2', 'audio': base64Encode([1, 2])});
+        await pump();
+
+        await sttChannels.last.incoming.close(); // STT connection lost
+        await pump();
+        expect(svc.currentState, TranslationConnectionState.closed);
+        expect(ttsChannels.single.fakeSink.closed, isFalse);
+
+        // The sentence already sent keeps arriving while STT is down.
+        ttsChannels.single.serverSend({'stream_id': 'stream-2', 'audio': base64Encode([3, 4]), 'audio_end': true});
+        ttsChannels.single.serverSend({'stream_id': 'stream-2', 'terminated': true});
+        await pump();
+        expect(deltas.where((d) => d.bytes.isNotEmpty).map((d) => d.bytes.toList()), [
+          [1, 2],
+          [3, 4],
+        ]);
+
+        await svc.connect(apiKey: 'k', targetLanguage: 'ru', newSession: false);
+        expect(sttChannels, hasLength(2));
+        expect(ttsChannels, hasLength(1), reason: 'TTS connection is reused');
+        sendTranslation(sttChannels.last, 'Дальше. ');
+        sendEnd(sttChannels.last);
+        await pump();
+        expect(ttsChannels.single.jsonSent.any((m) => m['stream_id'] == 'stream-3' && m['text'] == 'Дальше.'), isTrue);
+        await sub.cancel();
+      });
+
+      test('an STT error message tears down STT only', () async {
+        await svc.connect(apiKey: 'k', targetLanguage: 'ru');
+        sttChannels.single.serverSend({'error_code': 503, 'error_message': 'unavailable'});
+        await pump();
+        expect(svc.currentState, TranslationConnectionState.error);
+        expect(sttChannels.single.fakeSink.closed, isTrue);
+        expect(ttsChannels.single.fakeSink.closed, isFalse);
+      });
+
+      test('mic audio buffered during an outage is sent after the reconnect, paced at 1.5x', () async {
+        await svc.connect(apiKey: 'k', targetLanguage: 'ru');
+        await sttChannels.last.incoming.close();
+        await pump();
+        // 1 s of mic audio (20 frames), marked so the order can be checked.
+        for (var i = 0; i < 20; i++) {
+          svc.sendAudioChunk(Uint8List(SonioxRealtimeTranslationService.frameBytes)..[0] = i + 1);
+        }
+        await svc.connect(apiKey: 'k', targetLanguage: 'ru', newSession: false);
+        List<int> marks() => sttChannels.last.rawSent.whereType<Uint8List>().map((f) => f[0]).toList();
+        expect(marks(), [1, 2, 3], reason: 'first tick only, not one burst');
+        await Future<void>.delayed(const Duration(milliseconds: 350));
+        expect(marks().length, inInclusiveRange(9, 15));
+        await Future<void>.delayed(const Duration(milliseconds: 500));
+        expect(marks(), [for (var i = 1; i <= 20; i++) i]);
+
+        // Live again: frames go out as they come.
+        svc.sendAudioChunk(Uint8List(SonioxRealtimeTranslationService.frameBytes)..[0] = 99);
+        expect(marks().last, 99);
+      });
+
+      test('a stalled TTS connection is replaced and the sentence sent again; status is reported', () async {
+        await svc.connect(apiKey: 'k', targetLanguage: 'ru');
+        final reconnecting = <bool>[];
+        final sub = svc.onSpeechReconnectingChanged.listen(reconnecting.add);
+        sendTranslation(sttChannels.single, 'Привет. ');
+        sendEnd(sttChannels.single);
+        await pump();
+        expect(ttsChannels, hasLength(1));
+
+        // No audio for the complete text: after 3 s the connection counts as dead.
+        await Future<void>.delayed(const Duration(milliseconds: 3600));
+        expect(ttsChannels, hasLength(2));
+        expect(ttsChannels.first.fakeSink.closed, isTrue);
+        expect(ttsChannels.last.jsonSent.where((m) => m.containsKey('text')).single,
+            {'stream_id': 'stream-2', 'text': 'Привет.', 'text_end': true});
+        expect(reconnecting, [true, false]);
+        expect(svc.speechReconnecting, isFalse);
+        await sub.cancel();
+      });
+    });
+
     test('non-final tokens are provisional and replaced, final tokens appended once', () async {
       await service.connect(apiKey: 'k', targetLanguage: 'ru');
       final updates = <TranscriptUpdate>[];

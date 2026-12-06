@@ -108,6 +108,9 @@ class AppLocalizationsFr extends AppLocalizations {
   String get statusActive => 'Traduction en direct active';
 
   @override
+  String get statusSpeechReconnecting => 'En direct – reconnexion de la voix…';
+
+  @override
   String get statusFinishing =>
       'Fin de la traduction (traitement des phrases)...';
 

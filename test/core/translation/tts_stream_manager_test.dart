@@ -10,15 +10,20 @@ void main() {
   late List<TtsAudioEvent> audio; // audio and end markers
   late List<TtsAudioEvent> announced; // stream announcements (no audio, not last)
   late TtsStreamManager mgr;
+  late int stalls;
 
-  void setUpMgr() {
+  /// [unplayed]: streams whose audio playout has not started (and can therefore drop).
+  void setUpMgr({Set<String> unplayed = const {}}) {
     sent = [];
     audio = [];
     announced = [];
+    stalls = 0;
     mgr = TtsStreamManager(
       send: sent.add,
       configFor: (id) => {'stream_id': id, 'model': 'tts-rt-v2'},
       onAudio: (e) => (e.bytes.isEmpty && !e.isLast ? announced : audio).add(e),
+      discardUnplayed: unplayed.contains,
+      onStalled: () => stalls++,
     );
   }
 
@@ -105,6 +110,107 @@ void main() {
       expect(audio.where((a) => a.streamId == 'stream-2' && a.isLast && a.bytes.isEmpty), hasLength(1));
       expect(configured(), ['stream-3']);
       expect(sent.last['text'], 'Zwei.');
+      mgr.dispose();
+    });
+  });
+
+  test('connection reset: partial audio that was not played yet is discarded and the stream re-sent', () {
+    fakeAsync((async) {
+      setUpMgr(unplayed: {'stream-3'});
+      mgr.sendPiece(const TextPiece('Eins.', isEnd: true)); // stream-2: already playing
+      mgr.sendPiece(const TextPiece('Zwei, noch nicht gespielt.', isEnd: true)); // stream-3
+      mgr.handleMessage(audioMsg('stream-2'));
+      mgr.handleMessage(audioMsg('stream-3'));
+      mgr.handleMessage(audioMsg('stream-3'));
+      sent.clear();
+      audio.clear();
+
+      mgr.onConnectionReset();
+      expect(audio.map((a) => (a.streamId, a.isLast)), [('stream-2', true)]); // only stream-2 is ended
+      expect(configured(), ['stream-3']);
+      expect(sent.last, {'stream_id': 'stream-3', 'text': 'Zwei, noch nicht gespielt.', 'text_end': true});
+
+      mgr.handleMessage(audioMsg('stream-3', end: true));
+      expect(audio.last.sequenceNumber, 3000001); // counts from the start again
+      mgr.dispose();
+    });
+  });
+
+  test('connection reset: a stream whose audio is complete is not synthesized again', () {
+    fakeAsync((async) {
+      setUpMgr(unplayed: {'stream-2'});
+      mgr.sendPiece(const TextPiece('Eins.', isEnd: true));
+      mgr.handleMessage(audioMsg('stream-2', end: true)); // complete, only "terminated" missing
+      sent.clear();
+      mgr.onConnectionReset();
+      expect(sent, isEmpty);
+      expect(mgr.activeStreamCount, 0);
+      mgr.dispose();
+    });
+  });
+
+  test('error after partial audio is retried when none of that audio was played', () {
+    fakeAsync((async) {
+      setUpMgr(unplayed: {'stream-2'});
+      mgr.sendPiece(const TextPiece('Привет, мир.', isEnd: true));
+      mgr.handleMessage(audioMsg('stream-2'));
+      mgr.handleMessage({'stream_id': 'stream-2', 'error_code': 503, 'error_type': 'unavailable'});
+      mgr.handleMessage({'stream_id': 'stream-2', 'terminated': true});
+      async.elapse(const Duration(milliseconds: 400));
+      expect(configured(), ['stream-2', 'stream-2']);
+      expect(audio.where((a) => a.isLast), isEmpty);
+      mgr.dispose();
+    });
+  });
+
+  test('stall: complete text but no message within the timeout is reported once, then with doubled patience', () {
+    fakeAsync((async) {
+      setUpMgr();
+      mgr.sendPiece(const TextPiece('Hallo.', isEnd: true));
+      async.elapse(const Duration(milliseconds: 2900));
+      expect(stalls, 0);
+      async.elapse(const Duration(milliseconds: 200)); // 3 s without any message
+      expect(stalls, 1);
+      expect(mgr.stallTimeout, const Duration(seconds: 6));
+      async.elapse(const Duration(milliseconds: 4000)); // 7 s; the end fallback (8 s) is still ahead
+      expect(stalls, 1);
+
+      // It delivers after 7 s: the doubling ends; the patience now follows that latency (6 s max),
+      // otherwise it would be 12 s.
+      mgr.handleMessage(audioMsg('stream-2'));
+      expect(mgr.stallTimeout, const Duration(seconds: 6));
+      async.elapse(const Duration(milliseconds: 6100)); // ... and stalls mid-audio
+      expect(stalls, 2);
+      mgr.dispose();
+    });
+  });
+
+  test('stall: no report while text is still coming or audio keeps arriving', () {
+    fakeAsync((async) {
+      setUpMgr();
+      mgr.sendPiece(const TextPiece('Ein langer ')); // open stream: silence is normal
+      async.elapse(const Duration(seconds: 5));
+      expect(stalls, 0);
+      mgr.sendPiece(const TextPiece('Satz.', isEnd: true));
+      for (var i = 0; i < 10; i++) {
+        async.elapse(const Duration(seconds: 1));
+        mgr.handleMessage(audioMsg('stream-2'));
+      }
+      mgr.handleMessage(audioMsg('stream-2', end: true));
+      mgr.handleMessage({'stream_id': 'stream-2', 'terminated': true});
+      async.elapse(const Duration(seconds: 20));
+      expect(stalls, 0);
+      mgr.dispose();
+    });
+  });
+
+  test('stall timeout follows the measured TTS latency (3x, within 3-6 s)', () {
+    fakeAsync((async) {
+      setUpMgr();
+      mgr.sendPiece(const TextPiece('Hallo.', isEnd: true));
+      async.elapse(const Duration(milliseconds: 1500));
+      mgr.handleMessage(audioMsg('stream-2', end: true));
+      expect(mgr.stallTimeout, const Duration(milliseconds: 4500));
       mgr.dispose();
     });
   });

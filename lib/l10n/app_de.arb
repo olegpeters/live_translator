@@ -28,6 +28,7 @@
   "statusIdle": "Inaktiv",
   "statusConnecting": "Verbinde mit Soniox...",
   "statusActive": "Live-Übersetzung aktiv",
+  "statusSpeechReconnecting": "Live – Sprachausgabe verbindet neu…",
   "statusFinishing": "Beende Übersetzung (Sätze werden verarbeitet)...",
   "statusConnectionError": "Verbindungsfehler",
   "statusReconnecting": "Verbindung unterbrochen (Versuch {attempt}/{max})...",

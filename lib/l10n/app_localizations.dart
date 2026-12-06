@@ -272,6 +272,12 @@ abstract class AppLocalizations {
   /// **'Live translation active'**
   String get statusActive;
 
+  /// No description provided for @statusSpeechReconnecting.
+  ///
+  /// In en, this message translates to:
+  /// **'Live – speech reconnecting…'**
+  String get statusSpeechReconnecting;
+
   /// No description provided for @statusFinishing.
   ///
   /// In en, this message translates to:

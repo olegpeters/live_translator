@@ -18,6 +18,10 @@ Pipeline: Mic (`AudioService`, record) → Soniox STT + translation (`SonioxReal
 - **Reconnect:** the whole session (`TranslationProvider`) retries with 1/2/4/8/15 s waits, at most 8 attempts in a
   row; the count restarts after a connection held 30 s. The TTS socket alone (`_reconnectTtsChannel`) retries
   without limit while live (0.3 s doubling to 5 s, ±20 % jitter); its count restarts with the first message received.
+- **STT and TTS are independent connections:** losing STT (`_onSttLost`) tears down STT only; the TTS connection keeps
+  delivering the sentences already sent, and `connect(newSession: false)` reuses it. `close()` / a new session close
+  both. While the TTS connection is being replaced the status pill shows `statusSpeechReconnecting`
+  (`onSpeechReconnectingChanged`).
 - **Never send `api_key` in config payloads** (deprecated; "don't send it both ways"; refused from 15 Jan 2027).
 
 ## 2. Soniox STT (`stt-rt-v6`)
@@ -25,6 +29,9 @@ Pipeline: Mic (`AudioService`, record) → Soniox STT + translation (`SonioxReal
 - Non-final tokens are re-sent with every response and replace the previous provisional text; final tokens arrive once. Use `TranscriptModel` (final + provisional), never append non-final tokens.
 - `translation_status`: `original` (source), `translation`, `none` (not translated, e.g. already target language / playback echo).
 - Original-language text is not logged (user preference); only token timing (`start_ms`/`end_ms`) for gap diagnostics. Translated text is logged only in debug builds (release: length only), as the privacy policy promises the log holds no transcripts or translations.
+- **Cadence:** Soniox wants audio "in real-time or near real-time speed" and may disconnect on prolonged bursts.
+  Mic audio buffered while STT is down (max 10 s, `maxPendingInputAudioBytes`) is therefore sent paced at 1.5x real
+  time after the reconnect (`_drainTick`), never in one burst.
 - STT and TTS connections close after ~40 s without client messages; TTS keepalive is `{"keep_alive": true}` (sent every 20 s).
 
 ## 3. Soniox Realtime TTS Protocol (`wss://tts-rt[.eu].soniox.com/tts-websocket`)
@@ -33,7 +40,9 @@ Pipeline: Mic (`AudioService`, record) → Soniox STT + translation (`SonioxReal
 - **Responses:** `audio` (base64) + `audio_end`, then `{"terminated": true}`. A stream is complete only after `terminated`. After a stream error the server also sends `terminated`.
 - **Limits:** 5 concurrent streams per connection (`TtsStreamManager` uses max 4, queues the rest). A stream without text for "a few seconds" (no `text_end`) fails with `request_timeout` (408); keepalives don't extend it.
 - **Segmenting (`TranslationSegmenter`):** one TTS stream per sentence. Forward complete words only; end streams at confirmed sentence punctuation (followed by whitespace), STT `<end>`, or idle (`defaultIdleClose` 1.8 s, must stay above typical translation burst gaps ~1.6 s and below the 408 timeout). Never end streams at commas (prosody breaks, more streams → 429).
-- **Errors:** retry 408/429/5xx only if the stream produced no audio yet, with the *same* `stream_id` after `terminated` (keeps playout order). Otherwise emit an end marker.
+- **Errors:** retry 408/429/5xx with the *same* `stream_id` after `terminated` (keeps playout order) if the stream produced no audio yet, or if playout has played none of it (`PlayoutScheduler.discardSegment` drops the partial audio, the sentence is synthesized again as a whole). Otherwise emit an end marker. The same rule applies to streams cut off by a TTS reconnect; a stream whose audio is complete is never re-sent.
+- **Stall detection:** a configured stream whose text is complete must keep delivering. No message for `stallTimeout` (3x last TTS latency within 3–6 s, doubled per stall in a row up to 4x, reset by audio) → `onStalled` → the TTS connection is replaced. Open streams (text still coming) are not watched: silence is normal there.
+- **Account limit:** besides 5 streams per connection, the docs list 3 concurrently running TTS streams across all connections by default; `maxConcurrentStreams` is 4, so the 4th can get a 429 (retried).
 - **Sequence numbers** (`streamIndex * 1000000 + chunkIndex`) are assigned on receipt and stay monotonic for the whole session, including reconnects (`connect(newSession: false)`). Chunks of one stream therefore never arrive out of order (one TCP connection, no server-side index); only whole streams overtake each other.
 - **Announcement:** when a stream is opened, `TtsStreamManager` emits an event without audio (chunk index 0, not last). Every stream later gets an end marker (termination, error, `endFallbackTimeout` 8 s).
 

@@ -28,6 +28,7 @@
   "statusIdle": "Неактивно",
   "statusConnecting": "Подключение к Soniox...",
   "statusActive": "Синхронный перевод активен",
+  "statusSpeechReconnecting": "Перевод идёт – озвучка переподключается…",
   "statusFinishing": "Завершение перевода (обработка предложений)...",
   "statusConnectionError": "Ошибка соединения",
   "statusReconnecting": "Соединение прервано (попытка {attempt}/{max})...",

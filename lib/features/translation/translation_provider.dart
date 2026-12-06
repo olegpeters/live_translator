@@ -52,6 +52,7 @@ class TranslationProvider extends ChangeNotifier {
   StreamSubscription? _networkStateSubscription;
   StreamSubscription? _audioLevelSubscription;
   StreamSubscription? _bufferStatusSubscription;
+  StreamSubscription? _speechReconnectingSubscription;
   DateTime _lastStatusNotify = DateTime.fromMillisecondsSinceEpoch(0);
 
   bool _isTranslating = false;
@@ -103,6 +104,9 @@ class TranslationProvider extends ChangeNotifier {
 
   /// Translation is read aloud (otherwise text only). Off by default; switchable while live.
   bool get speechEnabled => _speechEnabled;
+
+  /// The speech (TTS) connection is being replaced; the translated text keeps coming.
+  bool get speechReconnecting => _speechEnabled && translationService.speechReconnecting;
   TranslationConnectionState get connectionState => _connectionState;
 
   double get phoneBufferSeconds =>
@@ -127,6 +131,8 @@ class TranslationProvider extends ChangeNotifier {
         regionDetector = regionDetector ?? SonioxRegionDetector(),
         playoutScheduler = playoutScheduler ?? PlayoutScheduler(output: audioService.createPcmOutput()) {
     audioService.isPlaybackActive = () => this.playoutScheduler.backlogSeconds > 0;
+    // A TTS stream cut off by a connection loss is synthesized again if nothing of it played yet.
+    translationService.discardUnplayedAudio = this.playoutScheduler.discardSegment;
     _initListeners();
     _loadSettings();
   }
@@ -187,6 +193,9 @@ class TranslationProvider extends ChangeNotifier {
       }
       notifyListeners();
     });
+
+    _speechReconnectingSubscription =
+        translationService.onSpeechReconnectingChanged.listen((_) => notifyListeners());
 
     // Playout status changes up to 20x/s; throttle UI rebuilds.
     _bufferStatusSubscription = playoutScheduler.onStatusChanged.listen((_) {
@@ -627,6 +636,7 @@ class TranslationProvider extends ChangeNotifier {
     _networkStateSubscription?.cancel();
     _audioLevelSubscription?.cancel();
     _bufferStatusSubscription?.cancel();
+    _speechReconnectingSubscription?.cancel();
     playoutScheduler.dispose();
     onboardTtsService.stop();
     _enableWakeLock(false);

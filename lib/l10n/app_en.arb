@@ -72,6 +72,7 @@
   "statusIdle": "Inactive",
   "statusConnecting": "Connecting to Soniox...",
   "statusActive": "Live translation active",
+  "statusSpeechReconnecting": "Live – speech reconnecting…",
   "statusFinishing": "Finishing translation (processing sentences)...",
   "statusConnectionError": "Connection error",
   "statusReconnecting": "Connection lost (attempt {attempt}/{max})...",

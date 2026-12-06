@@ -109,6 +109,9 @@ class AppLocalizationsEs extends AppLocalizations {
   String get statusActive => 'Traducción en directo activa';
 
   @override
+  String get statusSpeechReconnecting => 'En directo – reconectando la voz…';
+
+  @override
   String get statusFinishing =>
       'Finalizando la traducción (procesando frases)...';
 

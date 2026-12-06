@@ -239,6 +239,41 @@ void main() {
     });
   });
 
+  test('discardSegment drops unplayed audio, keeps the place and plays the new audio', () {
+    fakeAsync((async) {
+      setUpScheduler();
+      scheduler.addChunk(announce(2));
+      scheduler.addChunk(chunk(2, 1, speech(0.5)));
+      scheduler.addChunk(announce(3));
+      scheduler.addChunk(chunk(3, 1, speech(0.3), last: true));
+      async.elapse(const Duration(milliseconds: 500)); // stream-2 still waits for its start delay
+
+      expect(scheduler.discardSegment('stream-2'), isTrue);
+      async.elapse(const Duration(seconds: 5));
+      expect(output.writes, isEmpty, reason: 'stream-3 waits for the re-synthesized stream-2');
+
+      scheduler.addChunk(chunk(2, 1, speech(0.4), last: true));
+      async.elapse(const Duration(seconds: 2));
+      expect(output.segmentOrder, ['stream-2', 'stream-3']);
+      expect(output.writes.where((w) => w.$1 == 'stream-2').fold<int>(0, (s, w) => s + w.$2),
+          closeTo(rate * 0.4, rate * 0.05));
+      tearDownScheduler();
+    });
+  });
+
+  test('discardSegment refuses a segment that already plays or is unknown', () {
+    fakeAsync((async) {
+      setUpScheduler();
+      scheduler.addChunk(chunk(2, 1, speech(0.5)));
+      async.elapse(const Duration(seconds: 3)); // started
+      final written = output.writes.length;
+      expect(scheduler.discardSegment('stream-2'), isFalse);
+      expect(scheduler.discardSegment('stream-9'), isFalse);
+      expect(output.writes.length, written);
+      tearDownScheduler();
+    });
+  });
+
   test('device underrun while audio of the running segment is ready counts as feed underrun', () {
     fakeAsync((async) {
       setUpScheduler();

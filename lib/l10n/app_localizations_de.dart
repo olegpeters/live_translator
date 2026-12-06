@@ -106,6 +106,9 @@ class AppLocalizationsDe extends AppLocalizations {
   String get statusActive => 'Live-Übersetzung aktiv';
 
   @override
+  String get statusSpeechReconnecting => 'Live – Sprachausgabe verbindet neu…';
+
+  @override
   String get statusFinishing =>
       'Beende Übersetzung (Sätze werden verarbeitet)...';
 

@@ -108,6 +108,10 @@ class AppLocalizationsRu extends AppLocalizations {
   String get statusActive => 'Синхронный перевод активен';
 
   @override
+  String get statusSpeechReconnecting =>
+      'Перевод идёт – озвучка переподключается…';
+
+  @override
   String get statusFinishing =>
       'Завершение перевода (обработка предложений)...';
 

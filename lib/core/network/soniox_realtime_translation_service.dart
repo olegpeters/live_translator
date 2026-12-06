@@ -68,8 +68,18 @@ class TranscriptUpdate {
 class SonioxRealtimeTranslationService {
   /// 50 ms of 24 kHz PCM16 mono audio (24000 * 0.05 * 2 bytes) for low latency.
   static const int frameBytes = 2400;
-  /// Max buffered pending input audio (~3 seconds of 24kHz PCM16 mono = 144,000 bytes)
-  static const int maxPendingInputAudioBytes = 144000;
+  /// Mic audio kept while the STT connection is down (10 s of 24 kHz PCM16 mono); older audio
+  /// is discarded.
+  static const int maxPendingInputAudioBytes = 480000;
+
+  /// Buffered mic audio above this (0.5 s) is not sent in one burst but paced, see [_drainTick].
+  static const int pacedBacklogBytes = 24000;
+
+  /// Pacing of buffered mic audio after a reconnect: 3 frames (150 ms of audio) every 100 ms,
+  /// i.e. 1.5x real time. Soniox asks for "real-time or near real-time" cadence and may
+  /// disconnect on prolonged bursts.
+  static const Duration drainInterval = Duration(milliseconds: 100);
+  static const int drainFramesPerTick = 3;
   static const Duration _statsLogInterval = Duration(seconds: 5);
   static const int _levelLoggedFramesLimit = 5;
 
@@ -89,6 +99,7 @@ class SonioxRealtimeTranslationService {
   Timer? _stopTimer;
 
   final BytesBuilder _pending = BytesBuilder();
+  Timer? _drainTimer;
   int _sentFrames = 0;
   int _sentBytes = 0;
   DateTime? _lastStatsLog;
@@ -109,6 +120,14 @@ class SonioxRealtimeTranslationService {
   int _ignoredTokens = 0;
   Timer? _keepAliveTimer;
   int _ttsReconnectAttempts = 0;
+
+  /// A lost TTS connection is replaced (session live, reading aloud on, not stopping).
+  bool _ttsKeepAlive = false;
+  bool _speechReconnecting = false;
+
+  /// Set by the owner of the playout: discards the audio received so far for a TTS stream if
+  /// none of it was played yet (true), so the sentence can be synthesized again as a whole.
+  bool Function(String streamId)? discardUnplayedAudio;
   /// Changes whenever the TTS connection is opened or closed on purpose; a reconnect loop
   /// started before that gives up.
   int _ttsGeneration = 0;
@@ -122,6 +141,8 @@ class SonioxRealtimeTranslationService {
     configFor: _ttsConfig,
     onAudio: _onTtsAudio,
     log: _log,
+    discardUnplayed: (id) => discardUnplayedAudio?.call(id) ?? false,
+    onStalled: _onTtsStalled,
   );
   late final TranslationSegmenter _segmenter = TranslationSegmenter(onPiece: _tts.sendPiece);
   DateTime? _lastInputAudioSentTime;
@@ -134,6 +155,7 @@ class SonioxRealtimeTranslationService {
   int? _lastFinalSourceEndMs;
   final _stateController =
       StreamController<TranslationConnectionState>.broadcast();
+  final _speechReconnectingController = StreamController<bool>.broadcast();
 
   TranslationConnectionState _currentState =
       TranslationConnectionState.disconnected;
@@ -146,6 +168,10 @@ class SonioxRealtimeTranslationService {
   Stream<TranscriptUpdate> get onTranscriptUpdate => _transcriptUpdateController.stream;
   Stream<TranslationConnectionState> get onStateChanged =>
       _stateController.stream;
+
+  /// True while a lost TTS connection is being replaced (translation text continues).
+  Stream<bool> get onSpeechReconnectingChanged => _speechReconnectingController.stream;
+  bool get speechReconnecting => _speechReconnecting;
 
   TranslationConnectionState get currentState => _currentState;
   bool get isReady => _isReady;
@@ -171,6 +197,12 @@ class SonioxRealtimeTranslationService {
       error: error,
       stackTrace: stackTrace,
     );
+  }
+
+  void _setSpeechReconnecting(bool value) {
+    if (value == _speechReconnecting) return;
+    _speechReconnecting = value;
+    if (!_speechReconnectingController.isClosed) _speechReconnectingController.add(value);
   }
 
   void _setState(TranslationConnectionState state) {
@@ -212,57 +244,67 @@ class SonioxRealtimeTranslationService {
     _sourceLanguage = sourceLanguage;
     _glossary = glossary;
     _speechEnabled = speechEnabled;
+    final readyCompleter = Completer<void>();
+    _readyCompleter = readyCompleter;
+    readyCompleter.future.ignore(); // failures surface through the channels' ready futures
+    _setState(TranslationConnectionState.connecting);
+
+    await _closeStt(); // leftover of a lost connection
     if (newSession) {
       // Stream indices stay monotonic across reconnects within a session:
       // the playout scheduler drops audio of segments it has already finished.
+      await _closeTts();
       _tts.resetSession();
       _segmenter.reset();
       _pending.clear();
     } else {
       _log('Reconnecting within session (next TTS stream index ${_tts.nextStreamIndex}, '
-          '${_pending.length} bytes mic audio pending)');
+          '${_pending.length} bytes mic audio pending, TTS connection '
+          '${_ttsChannel != null ? 'kept' : _ttsReconnectingFor == _ttsGeneration ? 'reconnecting' : 'new'})');
     }
-    _ttsReconnectAttempts = 0;
-    _ttsGeneration++;
+    if (!_speechEnabled) await _closeTts();
+    _ttsKeepAlive = _speechEnabled;
     _lastFinalSourceEndMs = null; // STT audio timeline restarts with every connection
     _lastInputAudioSentTime = null;
     _translationLatencySeconds = 0.0;
     _isReady = false;
     _levelLoggedFrames = 0;
     _connectWatch = Stopwatch()..start();
-    final readyCompleter = Completer<void>();
-    _readyCompleter = readyCompleter;
-    readyCompleter.future.ignore(); // failures surface through the channels' ready futures
-
-    _setState(TranslationConnectionState.connecting);
     _log('Connecting to Soniox STT & TTS WebSockets (region ${_region.code})...');
 
     try {
-      // 1. STT + translation, 2. TTS
-      _sttChannel = openSonioxChannel(Uri.parse(_region.sttUrl), apiKey, factory: channelFactory);
-      if (_speechEnabled) {
-        _ttsChannel = openSonioxChannel(Uri.parse(_region.ttsUrl), apiKey, factory: channelFactory);
-      }
-
-      // Listen to STT stream
-      _sttSubscription = _sttChannel!.stream.listen(
+      // 1. STT + translation
+      final stt = openSonioxChannel(Uri.parse(_region.sttUrl), apiKey, factory: channelFactory);
+      _sttChannel = stt;
+      _sttSubscription = stt.stream.listen(
         (data) => _handleSttMessage(data),
         onError: (error, stackTrace) {
           _log('STT WebSocket error: $error', error: error, stackTrace: stackTrace);
           _failReady(error, stackTrace);
-          _setState(TranslationConnectionState.error);
-          close();
+          _onSttLost(stt, TranslationConnectionState.error);
         },
         onDone: () {
-          _log('STT WebSocket closed (code: ${_sttChannel?.closeCode})');
+          _log('STT WebSocket closed (code: ${stt.closeCode})');
+          if (!identical(_sttChannel, stt)) return;
+          if (_currentState == TranslationConnectionState.closing) {
+            close(); // graceful stop finished
+            return;
+          }
           if (!_isReady) {
             _failReady(StateError('STT WebSocket closed before session was ready'));
           }
-          _setState(TranslationConnectionState.closed);
+          _onSttLost(stt, TranslationConnectionState.closed);
         },
       );
 
-      if (_speechEnabled) {
+      // 2. TTS: independent of the STT connection. A TTS connection that survived an STT
+      // reconnect is kept with its running streams; a lost one is replaced by its own loop.
+      WebSocketChannel? newTts;
+      if (_speechEnabled && _ttsChannel == null && _ttsReconnectingFor != _ttsGeneration) {
+        _ttsGeneration++;
+        _ttsReconnectAttempts = 0;
+        newTts = openSonioxChannel(Uri.parse(_region.ttsUrl), apiKey, factory: channelFactory);
+        _ttsChannel = newTts;
         _listenTts();
         if (!newSession) {
           // New TTS connection: re-send streams that had not produced audio yet.
@@ -274,9 +316,10 @@ class SonioxRealtimeTranslationService {
       _sendSttConfig();
 
       // The session only counts as connected once the handshakes went through; otherwise a
-      // connection that never comes up would look like a successful (re)connect.
-      final tts = _ttsChannel;
-      await Future.wait([_sttChannel!.ready, if (tts != null) tts.ready]).timeout(readyTimeout, onTimeout: () {
+      // connection that never comes up would look like a successful (re)connect. On a reconnect
+      // a failing TTS handshake is left to the TTS reconnect loop.
+      await Future.wait([stt.ready, if (newTts != null && newSession) newTts.ready])
+          .timeout(readyTimeout, onTimeout: () {
         throw TimeoutException('Soniox session failed to connect within ${readyTimeout.inSeconds} s', readyTimeout);
       });
       if (!identical(_readyCompleter, readyCompleter)) {
@@ -286,10 +329,45 @@ class SonioxRealtimeTranslationService {
     } catch (e, stackTrace) {
       _log('Failed to establish Soniox translation session: $e',
           error: e, stackTrace: stackTrace);
-      await close();
+      if (newSession) {
+        await close();
+      } else {
+        await _closeStt(); // the TTS connection and its streams stay
+      }
       _setState(TranslationConnectionState.error);
       rethrow;
     }
+  }
+
+  /// The STT connection was lost: only it is torn down. The TTS connection keeps delivering
+  /// the sentences already sent; the owner reconnects with `connect(newSession: false)`.
+  void _onSttLost(WebSocketChannel channel, TranslationConnectionState state) {
+    if (!identical(_sttChannel, channel)) return;
+    unawaited(_closeStt());
+    _setState(state);
+  }
+
+  Future<void> _closeStt() async {
+    _drainTimer?.cancel();
+    _drainTimer = null;
+    _isReady = false;
+    final sub = _sttSubscription;
+    final channel = _sttChannel;
+    _sttSubscription = null;
+    _sttChannel = null;
+    await sub?.cancel();
+    unawaited(channel?.sink.close().catchError((_) {}));
+  }
+
+  Future<void> _closeTts() async {
+    _ttsGeneration++; // stops a reconnect loop
+    _setSpeechReconnecting(false);
+    final sub = _ttsSubscription;
+    final channel = _ttsChannel;
+    _ttsSubscription = null;
+    _ttsChannel = null;
+    await sub?.cancel();
+    unawaited(channel?.sink.close().catchError((_) {}));
   }
 
   void _sendSttConfig() {
@@ -374,9 +452,7 @@ class SonioxRealtimeTranslationService {
     // Soniox TTS closes the connection after ~40s without any client message (e.g. long pauses
     // between utterances). Keepalives don't extend per-stream text timeouts, so they're always safe.
     _keepAliveTimer = Timer.periodic(ttsKeepAliveInterval, (_) {
-      if (_currentState == TranslationConnectionState.connected) {
-        _ttsChannel?.sink.add(jsonEncode({'keep_alive': true}));
-      }
+      _ttsChannel?.sink.add(jsonEncode({'keep_alive': true}));
     });
   }
 
@@ -386,8 +462,14 @@ class SonioxRealtimeTranslationService {
     return Duration(milliseconds: (baseMs * (0.8 + 0.4 * jitter)).round());
   }
 
-  bool get _ttsWanted =>
-      _speechEnabled && _currentState == TranslationConnectionState.connected && _apiKey.isNotEmpty;
+  bool get _ttsWanted => _speechEnabled && _ttsKeepAlive && _apiKey.isNotEmpty;
+
+  /// Text was sent but the TTS connection delivers nothing (see [TtsStreamManager.stallTimeout]):
+  /// treat it as dead and replace it. Also covers the web, where there is no ping.
+  void _onTtsStalled() {
+    _log('TTS connection stalled; replacing it');
+    _reconnectTtsChannel();
+  }
 
   /// Replaces a lost TTS connection. Keeps trying (with backoff) as long as the session is live
   /// and reading aloud is on; the attempt counter restarts once the new connection delivers.
@@ -395,6 +477,7 @@ class SonioxRealtimeTranslationService {
     if (_ttsReconnectingFor == _ttsGeneration || !_ttsWanted) return;
     final generation = _ttsGeneration;
     _ttsReconnectingFor = generation;
+    _setSpeechReconnecting(true);
     bool current() => generation == _ttsGeneration && _ttsWanted;
     try {
       final oldSub = _ttsSubscription;
@@ -426,11 +509,15 @@ class SonioxRealtimeTranslationService {
         _ttsChannel = channel;
         _listenTts();
         _log('TTS WebSocket reconnected');
+        _setSpeechReconnecting(false);
         _tts.onConnectionReset();
         return;
       }
     } finally {
-      if (_ttsReconnectingFor == generation) _ttsReconnectingFor = null;
+      if (_ttsReconnectingFor == generation) {
+        _ttsReconnectingFor = null;
+        _setSpeechReconnecting(false);
+      }
     }
   }
 
@@ -440,7 +527,7 @@ class SonioxRealtimeTranslationService {
     _startKeepAliveTimer();
     _log('Soniox session ready after ${_connectWatch?.elapsedMilliseconds} ms');
     _setState(TranslationConnectionState.connected);
-    _flushPending();
+    _sendPending();
     final completer = _readyCompleter;
     if (completer != null && !completer.isCompleted) {
       completer.complete();
@@ -466,7 +553,12 @@ class SonioxRealtimeTranslationService {
       if (response.containsKey('error_code') && response['error_code'] != null) {
         _log('Soniox STT Error: ${response['error_code']} - ${response['error_message']}');
         _failReady(StateError('Soniox error: ${response['error_message']}'));
-        _setState(TranslationConnectionState.error);
+        final channel = _sttChannel;
+        if (channel != null) {
+          _onSttLost(channel, TranslationConnectionState.error);
+        } else {
+          _setState(TranslationConnectionState.error);
+        }
         return;
       }
 
@@ -566,10 +658,8 @@ class SonioxRealtimeTranslationService {
   }
 
   void _handleTtsMessage(dynamic message) {
-    if (_currentState == TranslationConnectionState.disconnected ||
-        _currentState == TranslationConnectionState.closed) {
-      return;
-    }
+    // Independent of the STT connection state: sentences already sent keep playing while
+    // the STT connection is being replaced.
     try {
       _ttsReconnectAttempts = 0; // the connection delivers
       if (message is String) {
@@ -604,18 +694,47 @@ class SonioxRealtimeTranslationService {
     }
 
     _pending.add(pcm16Chunk);
-    if (_pending.length < frameBytes) return;
-
-    final Uint8List all = _pending.takeBytes();
-    int offset = 0;
-    while (all.length - offset >= frameBytes) {
-      _sendFrame(Uint8List.sublistView(all, offset, offset + frameBytes));
-      offset += frameBytes;
-    }
-    if (offset < all.length) {
-      _pending.add(Uint8List.fromList(all.sublist(offset)));
-    }
+    _sendPending();
     _logStatsIfDue();
+  }
+
+  /// Sends the complete frames in [_pending]. A backlog (mic audio buffered while the STT
+  /// connection was down) is not sent in one burst but paced by [_drainTick].
+  void _sendPending() {
+    if (_drainTimer != null) return; // the drain picks up what was just added
+    if (_pending.length > pacedBacklogBytes) {
+      _log('Sending ${_pending.length} bytes of buffered mic audio paced at 1.5x real time');
+      _drainTimer = Timer.periodic(drainInterval, (_) => _drainTick());
+      _drainTick();
+      return;
+    }
+    _sendFrames(_pending.length ~/ frameBytes);
+  }
+
+  void _drainTick() {
+    if (!_isReady || _sttChannel == null) {
+      _drainTimer?.cancel();
+      _drainTimer = null;
+      return;
+    }
+    _sendFrames(drainFramesPerTick);
+    if (_pending.length < frameBytes) {
+      _drainTimer?.cancel();
+      _drainTimer = null;
+      _log('Buffered mic audio sent; live again');
+    }
+  }
+
+  /// Sends up to [maxFrames] complete frames from the front of [_pending].
+  void _sendFrames(int maxFrames) {
+    final count = math.min(maxFrames, _pending.length ~/ frameBytes);
+    if (count <= 0) return;
+    final Uint8List all = _pending.takeBytes();
+    final sentBytes = count * frameBytes;
+    for (var offset = 0; offset < sentBytes; offset += frameBytes) {
+      _sendFrame(Uint8List.sublistView(all, offset, offset + frameBytes));
+    }
+    if (sentBytes < all.length) _pending.add(Uint8List.sublistView(all, sentBytes));
   }
 
   void _sendFrame(Uint8List frame) {
@@ -654,11 +773,16 @@ class SonioxRealtimeTranslationService {
     }
   }
 
+  /// Sends everything pending at once, the last frame padded with silence (stopping).
   void _flushPending() {
+    _drainTimer?.cancel();
+    _drainTimer = null;
     if (_pending.isEmpty || _sttChannel == null) {
       _pending.clear();
       return;
     }
+    _sendFrames(_pending.length ~/ frameBytes);
+    if (_pending.isEmpty) return;
     final Uint8List rest = _pending.takeBytes();
     final Uint8List frame = Uint8List(frameBytes);
     frame.setRange(0, rest.length, rest);
@@ -678,20 +802,16 @@ class SonioxRealtimeTranslationService {
     _ttsGeneration++;
     _log('Reading aloud ${enabled ? 'on' : 'off'}');
     if (!enabled) {
-      final sub = _ttsSubscription;
-      final channel = _ttsChannel;
-      _ttsSubscription = null;
-      _ttsChannel = null;
+      _ttsKeepAlive = false;
       _segmenter.reset();
       _tts.abandonAll();
-      await sub?.cancel();
-      try {
-        await channel?.sink.close();
-      } catch (_) {}
+      await _closeTts();
       return;
     }
     if (_currentState != TranslationConnectionState.connected) return; // next connect opens TTS
+    _ttsKeepAlive = true;
     _ttsReconnectAttempts = 0;
+    _setSpeechReconnecting(false);
     _segmenter.reset();
     _ttsChannel = openSonioxChannel(Uri.parse(_region.ttsUrl), _apiKey, factory: channelFactory);
     _listenTts();
@@ -705,6 +825,7 @@ class SonioxRealtimeTranslationService {
     }
 
     _log('Initiating graceful stop...');
+    _ttsKeepAlive = false; // a TTS connection lost now is not replaced
     _keepAliveTimer?.cancel();
     _keepAliveTimer = null;
     _flushPending();
@@ -727,7 +848,7 @@ class SonioxRealtimeTranslationService {
   Future<void> close() async {
     _log('Closing Soniox WebSocket connections...');
     _currentState = TranslationConnectionState.disconnected;
-    _ttsGeneration++;
+    _ttsKeepAlive = false;
     _keepAliveTimer?.cancel();
     _keepAliveTimer = null;
     // TTS stream state, segmenter text and pending mic audio are kept so a reconnect continues
@@ -747,15 +868,8 @@ class SonioxRealtimeTranslationService {
     _sentBytes = 0;
     _lastStatsLog = null;
 
-    await _sttSubscription?.cancel();
-    _sttSubscription = null;
-    await _ttsSubscription?.cancel();
-    _ttsSubscription = null;
-
-    await _sttChannel?.sink.close();
-    _sttChannel = null;
-    await _ttsChannel?.sink.close();
-    _ttsChannel = null;
+    await _closeStt();
+    await _closeTts();
 
     _setState(TranslationConnectionState.disconnected);
   }
@@ -769,5 +883,6 @@ class SonioxRealtimeTranslationService {
     await _sourceTranscriptController.close();
     await _transcriptUpdateController.close();
     await _stateController.close();
+    await _speechReconnectingController.close();
   }
 }
