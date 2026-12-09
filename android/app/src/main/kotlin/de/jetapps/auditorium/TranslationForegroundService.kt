@@ -27,6 +27,8 @@ class TranslationForegroundService : Service() {
         // RECORD_AUDIO or while the app is not eligible. Without it there is nothing to keep alive.
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             Log.w(TAG, "RECORD_AUDIO not granted, not starting foreground service")
+            state = "failed"
+            lastError = "RECORD_AUDIO not granted"
             stopSelf()
             return START_NOT_STICKY
         }
@@ -37,13 +39,22 @@ class TranslationForegroundService : Service() {
             } else {
                 startForeground(NOTIFICATION_ID, notification)
             }
+            state = "running"
+            lastError = null
         } catch (e: RuntimeException) {
             // SecurityException / ForegroundServiceStartNotAllowedException: translation still
             // works in the foreground, only background capture is lost.
             Log.w(TAG, "Could not start foreground service", e)
+            state = "failed"
+            lastError = "${e.javaClass.simpleName}: ${e.message}"
             stopSelf()
         }
         return START_NOT_STICKY
+    }
+
+    override fun onDestroy() {
+        if (state == "running") state = "stopped"
+        super.onDestroy()
     }
 
     private fun buildNotification(): Notification {
@@ -78,7 +89,29 @@ class TranslationForegroundService : Service() {
         private const val CHANNEL_ID = "live_translation"
         private const val NOTIFICATION_ID = 4711
 
+        /** "stopped", "starting", "running" or "failed" (see [lastError]); reported to the app log. */
+        @Volatile var state = "stopped"
+            private set
+        @Volatile var lastError: String? = null
+            private set
+
+        /** State of the service and of the notification it shows (for the app log). */
+        fun status(context: Context): Map<String, Any?> {
+            val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            val appNotifications = Build.VERSION.SDK_INT < Build.VERSION_CODES.N || manager.areNotificationsEnabled()
+            val channelEnabled = Build.VERSION.SDK_INT < Build.VERSION_CODES.O ||
+                manager.getNotificationChannel(CHANNEL_ID)?.importance != NotificationManager.IMPORTANCE_NONE
+            return mapOf(
+                "state" to state,
+                "error" to lastError,
+                "notificationsEnabled" to appNotifications,
+                "channelEnabled" to channelEnabled,
+            )
+        }
+
         fun start(context: Context) {
+            state = "starting"
+            lastError = null
             val intent = Intent(context, TranslationForegroundService::class.java)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 context.startForegroundService(intent)
@@ -88,6 +121,7 @@ class TranslationForegroundService : Service() {
         }
 
         fun stop(context: Context) {
+            if (state != "running") state = "stopped"
             context.stopService(Intent(context, TranslationForegroundService::class.java))
         }
     }

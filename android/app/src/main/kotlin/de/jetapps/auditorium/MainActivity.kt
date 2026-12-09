@@ -28,6 +28,7 @@ class MainActivity : FlutterActivity() {
                             result.success(null)
                         }
                         "isHeadphoneConnected" -> result.success(isHeadphoneConnected())
+                        "foregroundServiceStatus" -> result.success(TranslationForegroundService.status(applicationContext))
                         else -> result.notImplemented()
                     }
                 } catch (e: Exception) {

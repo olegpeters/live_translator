@@ -337,16 +337,37 @@ class TranslationProvider extends ChangeNotifier {
 
   /// The connection was lost while translating: reconnect within the session, with growing
   /// waits, and stop only after [maxReconnectAttempts] failed attempts in a row.
+  /// Whether Android accepted the foreground service that keeps translation alive in the
+  /// background. Without it the app may be frozen or killed as soon as it leaves the screen.
+  Future<void> _logForegroundServiceStart() async {
+    final status = await AndroidPlatform.foregroundServiceStatusAfterStart();
+    if (status == null) return;
+    final ok = status.running && status.notificationVisible;
+    AppLogger.log(
+      status.running
+          ? 'Foreground service running${status.hiddenReason != null ? ', but ${status.hiddenReason}' : ''}'
+          : 'Translation will stop when the app leaves the screen: $status',
+      tag: 'TranslationProvider',
+      level: ok ? LogLevel.info : LogLevel.warning,
+    );
+  }
+
   /// One line with the session totals (connection, mic, playout): the routine per-sentence
   /// lines roll over in long sessions, these show the trend.
   void _logStats() {
     final since = _liveSince;
     final live = since == null ? '-' : '${DateTime.now().difference(since).inMinutes} min';
-    AppLogger.info(
-      'Session stats: live $live | ${translationService.statsSummary}'
-      '${_speechEnabled && _ttsEngine == 'soniox' ? ' | ${playoutScheduler.statsSummary}' : ''}',
-      tag: 'TranslationProvider',
-    );
+    final speech = _speechEnabled && _ttsEngine == 'soniox' ? ' | ${playoutScheduler.statsSummary}' : '';
+    final service = AndroidPlatform.isAndroid ? AndroidPlatform.foregroundServiceStatus() : Future.value(null);
+    // The service state belongs in this line too: it can be stopped by the system later.
+    service.then((status) {
+      AppLogger.log(
+        'Session stats: live $live | ${translationService.statsSummary}$speech'
+        '${status != null ? ' | $status' : ''}',
+        tag: 'TranslationProvider',
+        level: status == null || status.running ? LogLevel.info : LogLevel.warning,
+      );
+    });
   }
 
   Future<void> _handleUnexpectedDisconnect() async {
@@ -507,6 +528,7 @@ class TranslationProvider extends ChangeNotifier {
         await Permission.notification.request();
       }
       await AndroidPlatform.startForegroundService();
+      unawaited(_logForegroundServiceStart());
       await audioService.startRecording();
       _micRecorder = await _openMicRecorderIfEnabled();
       _audioRecordSubscription = audioService.audioStream.listen((chunk) {
