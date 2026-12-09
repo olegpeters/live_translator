@@ -4,6 +4,7 @@ import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:auditorium/core/network/soniox_realtime_translation_service.dart';
+import 'package:auditorium/core/logging/app_logger.dart';
 import 'package:auditorium/core/translation/glossary.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
 
@@ -749,6 +750,33 @@ void main() {
         expect(svc.speechReconnecting, isFalse);
         await sub.cancel();
       });
+    });
+
+    test('session stats count STT responses, server-processed audio and final tokens by status', () async {
+      await service.connect(apiKey: 'k', targetLanguage: 'ru');
+      sttChannel.serverSend({
+        'tokens': [
+          {'text': 'Hallo', 'translation_status': 'original', 'is_final': true},
+          {'text': 'Привет', 'translation_status': 'translation', 'is_final': true},
+          {'text': 'да', 'translation_status': 'none', 'is_final': true},
+          {'text': 'wei', 'translation_status': 'original', 'is_final': false},
+        ],
+        'total_audio_proc_ms': 4200,
+      });
+      await pump();
+      expect(service.statsSummary, contains('STT 1 responses, server processed 4s audio, '
+          'final tokens 1 original / 1 translated / 1 untranslated'));
+    });
+
+    test('a connection that gets audio but never answers is reported once', () async {
+      AppLogger.clear();
+      await service.connect(apiKey: 'k', targetLanguage: 'ru');
+      for (var i = 0; i < SonioxRealtimeTranslationService.silentSttWarningFrames * 2; i++) {
+        service.sendAudioChunk(Uint8List(SonioxRealtimeTranslationService.frameBytes));
+      }
+      final warnings = AppLogger.logs.where((e) => e.message.startsWith('STT: no response at all')).toList();
+      expect(warnings, hasLength(1));
+      expect(warnings.single.level, LogLevel.warning);
     });
 
     test('non-final tokens are provisional and replaced, final tokens appended once', () async {

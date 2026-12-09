@@ -111,6 +111,18 @@ class SonioxRealtimeTranslationService {
   int _translatedChars = 0;
   bool _bufferingLogged = false;
   bool _overflowLogged = false;
+
+  // --- STT responses (session totals / current connection), to see whether Soniox answers at all
+  int _sttResponses = 0;
+  int _sttResponsesIgnored = 0;
+  int _finalOriginal = 0, _finalTranslated = 0, _finalUntranslated = 0;
+  int _connectionResponses = 0;
+  int _connectionFramesSent = 0;
+  int? _serverAudioMs;
+  bool _silentSttWarned = false;
+
+  /// Audio sent on one connection without any STT response before a warning (10 s).
+  static const int silentSttWarningFrames = 200;
   bool _ttsDeferLogged = false;
 
   Completer<void>? _readyCompleter;
@@ -185,6 +197,10 @@ class SonioxRealtimeTranslationService {
   String get statsSummary =>
       'mic ${(_sentFrames * 0.05).toStringAsFixed(0)}s sent'
       '${_discardedInputBytes > 0 ? ' (${(_discardedInputBytes / 48000).toStringAsFixed(1)}s lost in outages)' : ''}, '
+      'STT $_sttResponses responses'
+      '${_sttResponsesIgnored > 0 ? ' ($_sttResponsesIgnored ignored, not live)' : ''}'
+      '${_serverAudioMs != null ? ', server processed ${(_serverAudioMs! / 1000).toStringAsFixed(0)}s audio' : ''}, '
+      'final tokens $_finalOriginal original / $_finalTranslated translated / $_finalUntranslated untranslated, '
       '$_translatedChars chars translated, translation latency ${_translationLatencySeconds.toStringAsFixed(2)}s, '
       'STT connections $_sttConnections, TTS reconnects $_ttsReconnects';
 
@@ -282,6 +298,11 @@ class SonioxRealtimeTranslationService {
       _ttsReconnects = 0;
       _translatedChars = 0;
       _ignoredTokens = 0;
+      _sttResponses = 0;
+      _sttResponsesIgnored = 0;
+      _finalOriginal = 0;
+      _finalTranslated = 0;
+      _finalUntranslated = 0;
     } else {
       _log('Reconnecting within session (next TTS stream index ${_tts.nextStreamIndex}, '
           '${_pending.length} bytes mic audio pending, TTS connection '
@@ -295,6 +316,10 @@ class SonioxRealtimeTranslationService {
     _isReady = false;
     _levelLoggedFrames = 0;
     _levelSumSquares = 0;
+    _connectionResponses = 0;
+    _connectionFramesSent = 0;
+    _serverAudioMs = null;
+    _silentSttWarned = false;
     _connectWatch = Stopwatch()..start();
     _log('Connecting to Soniox STT & TTS WebSockets (region ${_region.code})...');
 
@@ -582,11 +607,19 @@ class SonioxRealtimeTranslationService {
   void _handleSttMessage(dynamic message) {
     if (_currentState == TranslationConnectionState.disconnected ||
         _currentState == TranslationConnectionState.closed) {
+      _sttResponsesIgnored++;
       return;
     }
+    _sttResponses++;
+    _connectionResponses++;
     try {
-      if (message is! String) return;
+      if (message is! String) {
+        _log('Unexpected binary STT message (${message.runtimeType}); ignored', warning: true);
+        return;
+      }
       final Map<String, dynamic> response = jsonDecode(message);
+      final processed = (response['total_audio_proc_ms'] as num?)?.toInt();
+      if (processed != null) _serverAudioMs = processed;
 
       if (response.containsKey('error_code') && response['error_code'] != null) {
         _log('Soniox STT Error: ${response['error_code']} - ${response['error_message']}', warning: true);
@@ -630,6 +663,7 @@ class SonioxRealtimeTranslationService {
       if (translationStatus == 'original') {
         // Original-language text is intentionally not logged (only timing for gap diagnostics).
         if (isFinal) {
+          _finalOriginal++;
           finalSource.write(text);
           _trackSourceTiming(tokenObj);
         } else {
@@ -638,6 +672,7 @@ class SonioxRealtimeTranslationService {
       } else if (translationStatus == 'none') {
         // Spoken text not translated, typically already in the target language
         // (e.g. echo of our own TTS output in speaker mode).
+        if (isFinal) _finalUntranslated++;
         if (isFinal && ++_ignoredTokens % 20 == 1) {
           _log('STT: $_ignoredTokens final token(s) with translation_status "none" ignored '
               '(target-language speech / possible playback echo)');
@@ -647,6 +682,7 @@ class SonioxRealtimeTranslationService {
           // Not logged per token (hundreds per minute, and the log must hold no translations);
           // the TTS stream summary and the session statistics cover it.
           _translatedChars += text.length;
+          _finalTranslated++;
           if (_lastInputAudioSentTime != null) {
             _translationLatencySeconds =
                 DateTime.now().difference(_lastInputAudioSentTime!).inMilliseconds / 1000.0;
@@ -783,7 +819,13 @@ class SonioxRealtimeTranslationService {
   void _sendFrame(Uint8List frame) {
     _sttChannel?.sink.add(frame);
     _sentFrames++;
+    _connectionFramesSent++;
     _lastInputAudioSentTime = DateTime.now();
+    if (!_silentSttWarned && _connectionResponses == 0 && _connectionFramesSent >= silentSttWarningFrames) {
+      _silentSttWarned = true; // once per connection
+      _log('STT: no response at all after ${(_connectionFramesSent * 0.05).toStringAsFixed(0)}s of audio sent '
+          '(state ${_currentState.name}, channel ${_sttChannel != null ? 'open' : 'missing'})', warning: true);
+    }
     _logFirstFramesLevel(frame);
   }
 
