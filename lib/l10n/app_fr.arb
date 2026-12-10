@@ -125,5 +125,6 @@
   "bugReportSubject": "Auditorium : rapport d’erreur ({file})",
   "bugReportText": "Rapport d’erreur Auditorium – à envoyer à {email}.\nDécrivez brièvement ce qui s’est passé et quand.\nLe journal joint ne contient que des événements techniques, sans audio ni texte de la conférence.",
   "logShareSubject": "Auditorium : journal de l’app ({file})",
-  "logShareText": "Journal de débogage Auditorium"
+  "logShareText": "Journal de débogage Auditorium",
+  "settingsAppVersion": "Version {version}"
 }

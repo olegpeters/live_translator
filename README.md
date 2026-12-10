@@ -24,9 +24,14 @@ Architektur, Soniox-Protokoll und Audio-Details: siehe [AGENTS.md](AGENTS.md).
 ## Release (Google Play)
 
 ```sh
-flutter build appbundle --release
+tool/build_release.sh            # App Bundle: build/app/outputs/bundle/release/app-release.aab
+tool/build_release.sh apk        # APK zum direkten Installieren
 ```
 
-- Vor jedem Upload die Build-Nummer in `pubspec.yaml` erhöhen (`version: x.y.z+<build>`).
+- Build-Nummer (`versionCode`) = Anzahl der Commits, wird automatisch gesetzt und steigt mit
+  jedem Commit. Vor dem Upload committen, sonst trägt der Build den Commit mit `-dirty`.
+- Version (`versionName`) = `version` in `pubspec.yaml` (Teil vor dem `+`); für ein neues
+  Release dort erhöhen.
+- Version, Build-Nummer und Commit stehen unten in den Einstellungen und im Kopf jedes Log-Exports.
 - Store-Texte: `fastlane/metadata/android/de-DE/`.
 - Debug-Funktionen (Mikrofon-Mitschnitt) sind in Release-Builds deaktiviert.

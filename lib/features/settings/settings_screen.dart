@@ -1,5 +1,6 @@
 import 'package:flutter/foundation.dart' show kReleaseMode;
 import 'package:flutter/material.dart';
+import '../../core/app/app_version.dart';
 import '../../core/logging/app_logger.dart';
 import '../../core/logging/log_report.dart';
 import '../../core/network/soniox_region.dart';
@@ -395,6 +396,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     ),
                   ],
                   const SizedBox(height: 32),
+                  Center(
+                    child: Text(
+                      l.settingsAppVersion(AppVersion.label),
+                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                            color: Theme.of(context).colorScheme.onSurfaceVariant,
+                          ),
+                    ),
+                  ),
                 ],
               ),
             ),

@@ -125,5 +125,6 @@
   "bugReportSubject": "Auditorium Fehlerbericht ({file})",
   "bugReportText": "Fehlerbericht Auditorium – bitte an {email} senden.\nBeschreibe kurz, was passiert ist und wann.\nDas angehängte Protokoll enthält nur technische Ereignisse – kein Audio und keinen Vortragstext.",
   "logShareSubject": "Auditorium App-Log ({file})",
-  "logShareText": "Auditorium Debugging-Protokoll"
+  "logShareText": "Auditorium Debugging-Protokoll",
+  "settingsAppVersion": "Version {version}"
 }

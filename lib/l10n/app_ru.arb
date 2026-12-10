@@ -125,5 +125,6 @@
   "bugReportSubject": "Auditorium: отчёт об ошибке ({file})",
   "bugReportText": "Отчёт об ошибке Auditorium – пожалуйста, отправьте на {email}.\nКратко опишите, что произошло и когда.\nПриложенный журнал содержит только технические события – без аудио и текста доклада.",
   "logShareSubject": "Auditorium: журнал приложения ({file})",
-  "logShareText": "Отладочный журнал Auditorium"
+  "logShareText": "Отладочный журнал Auditorium",
+  "settingsAppVersion": "Версия {version}"
 }

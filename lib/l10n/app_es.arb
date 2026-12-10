@@ -125,5 +125,6 @@
   "bugReportSubject": "Auditorium: informe de error ({file})",
   "bugReportText": "Informe de error de Auditorium – envíalo a {email}.\nDescribe brevemente qué ocurrió y cuándo.\nEl registro adjunto solo contiene eventos técnicos, sin audio ni texto de la charla.",
   "logShareSubject": "Auditorium: registro de la app ({file})",
-  "logShareText": "Registro de depuración de Auditorium"
+  "logShareText": "Registro de depuración de Auditorium",
+  "settingsAppVersion": "Versión {version}"
 }

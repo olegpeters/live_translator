@@ -465,4 +465,9 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get logShareText => 'Auditorium debug log';
+
+  @override
+  String settingsAppVersion(String version) {
+    return 'Version $version';
+  }
 }

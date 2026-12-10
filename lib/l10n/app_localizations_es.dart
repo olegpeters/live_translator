@@ -467,4 +467,9 @@ class AppLocalizationsEs extends AppLocalizations {
 
   @override
   String get logShareText => 'Registro de depuración de Auditorium';
+
+  @override
+  String settingsAppVersion(String version) {
+    return 'Versión $version';
+  }
 }

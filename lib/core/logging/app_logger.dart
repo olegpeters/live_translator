@@ -211,6 +211,9 @@ class AppLogger {
     logCountNotifier.value = 0;
   }
 
+  /// Version of the running build (set at start), shown in the export header.
+  static String appVersion = '?';
+
   /// Generate full formatted text string for export.
   static String exportFormattedLog() {
     final now = DateTime.now();
@@ -218,6 +221,7 @@ class AppLogger {
     final buffer = StringBuffer();
     buffer.writeln('==================================================');
     buffer.writeln('Auditorium App Log');
+    buffer.writeln('App Version: $appVersion');
     buffer.writeln('App Launch: ${LogEntry._formatTimestamp(sessionStart)}');
     buffer.writeln('Export Time: ${LogEntry._formatTimestamp(now)}');
     buffer.writeln('Total Log Entries: ${entries.length}');

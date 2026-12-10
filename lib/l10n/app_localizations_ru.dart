@@ -469,4 +469,9 @@ class AppLocalizationsRu extends AppLocalizations {
 
   @override
   String get logShareText => 'Отладочный журнал Auditorium';
+
+  @override
+  String settingsAppVersion(String version) {
+    return 'Версия $version';
+  }
 }

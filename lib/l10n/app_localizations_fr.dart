@@ -468,4 +468,9 @@ class AppLocalizationsFr extends AppLocalizations {
 
   @override
   String get logShareText => 'Journal de débogage Auditorium';
+
+  @override
+  String settingsAppVersion(String version) {
+    return 'Version $version';
+  }
 }

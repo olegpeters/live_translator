@@ -859,6 +859,12 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Auditorium debug log'**
   String get logShareText;
+
+  /// App version at the bottom of the settings: version name (build number, commit).
+  ///
+  /// In en, this message translates to:
+  /// **'Version {version}'**
+  String settingsAppVersion(String version);
 }
 
 class _AppLocalizationsDelegate

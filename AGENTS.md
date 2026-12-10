@@ -113,3 +113,9 @@ Pipeline: Mic (`AudioService`, record) → Soniox STT + translation (`SonioxReal
 ## 10. Glossaries
 - Presets live in `assets/glossary/*.txt` (bundled). New presets: follow `docs/glossary_template.txt`
   (format, content rules, how to register the preset and test it).
+
+## 11. Version / Build
+- Version name = `version` in `pubspec.yaml`; build number (Android `versionCode`) = commit count on HEAD;
+  commit = `--dart-define=GIT_SHA` (short hash, `-dirty` with uncommitted changes). `tool/build_release.sh
+  [target] [flutter args]` sets both. `AppVersion.label` ("1.1.0 (74, a1b2c3d)", `dev` without commit) is
+  logged at start, in the log export header and shown at the bottom of the settings.

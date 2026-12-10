@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
+import 'core/app/app_version.dart';
 import 'core/audio/audio_service.dart';
 import 'core/logging/app_logger.dart';
 import 'core/logging/error_handlers.dart';
@@ -16,7 +17,9 @@ void main() async {
   WidgetsFlutterBinding.ensureInitialized();
   installErrorHandlers();
 
-  AppLogger.info('Auditorium gestartet', tag: 'App');
+  await AppVersion.load();
+  AppLogger.appVersion = AppVersion.label;
+  AppLogger.info('Auditorium ${AppVersion.label} gestartet', tag: 'App');
 
   final settingsRepository = SettingsRepository();
   await settingsRepository.init();

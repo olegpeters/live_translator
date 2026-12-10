@@ -287,5 +287,14 @@
       }
     }
   },
-  "logShareText": "Auditorium debug log"
+  "logShareText": "Auditorium debug log",
+  "settingsAppVersion": "Version {version}",
+  "@settingsAppVersion": {
+    "description": "App version at the bottom of the settings: version name (build number, commit).",
+    "placeholders": {
+      "version": {
+        "type": "String"
+      }
+    }
+  }
 }
